@@ -2,7 +2,15 @@
 
 VanaView is a graphics plugin for Final Fantasy XI on Ashita v4. It lets you see scenery farther away, keeps visible objects detailed as you approach, and reduces texture shimmer on ground and foliage. You can also adjust fog and simple character shadows in game.
 
-> **Phoenix players.** VanaView is approved for use on the Phoenix server. Disable **Phoenix Lighting** before loading VanaView. The two plugins are incompatible.
+## Compatibility
+
+VanaView has been tested on these Ashita v4 setups.
+
+- **Retail FFXI**
+- **PhoenixXI** with **Phoenix Lighting** disabled. VanaView is approved for use on PhoenixXI.
+- **LandSandBoat (LSB) servers** that do not use a custom renderer.
+
+**The ZenithXI renderer (ZenithGfx) is incompatible with VanaView.**
 
 > **Do not use the `drawdistance` addon with VanaView.** Use VanaView alone to control draw distance. Running both can cause conflicting settings, addon load errors or a client crash. Remove `drawdistance` from your startup script and unload it with `/addon unload drawdistance` before loading VanaView. The separate `distance` addon, which displays the distance to your target, is unaffected.
 
