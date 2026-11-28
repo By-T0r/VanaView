@@ -198,19 +198,21 @@ public:
         if (m_mode == Mode::Auto) m_auto.present(device);
     }
 
-    bool draw(IDirect3DDevice8* device, D3DPRIMITIVETYPE type, UINT startVertex, UINT count, unsigned* actualLevels=nullptr)
+    bool draw(IDirect3DDevice8* device, D3DPRIMITIVETYPE type, UINT startVertex, UINT count, unsigned* actualLevels=nullptr, DrawInputs* inputs=nullptr)
     {
         if (m_mode == Mode::Off || m_paused || m_inDraw ||
             (type != D3DPT_TRIANGLELIST && !(m_mode == Mode::Auto && type == D3DPT_TRIANGLESTRIP))) return false;
-        ComPtr<IDirect3DBaseTexture8> color;
-        if (FAILED(device->GetTexture(0, color.GetAddressOf())) || !color) return false;
+        ComPtr<IDirect3DBaseTexture8> localColor;
+        IDirect3DBaseTexture8* color{};
+        if (FAILED(DrawInputs::texture(device,0,localColor,color,inputs)) || !color) return false;
         if (m_mode == Mode::Auto) {
-            const auto selected = m_auto.select(device, type, color.Get(), m_cacheOnly, m_autoDetail, m_autoBlend);
+            const auto selected = m_auto.select(device, type, color, m_cacheOnly, m_autoDetail, m_autoBlend, inputs);
             if (!selected.texture) return false;
             const auto start = selected.firstUse ? AutoColorMipmaps::Clock::now() : AutoColorMipmaps::Clock::time_point{};
-            const bool drawn = replace_draw(device, type, startVertex, count, color.Get(), selected.texture,
+            if (inputs) inputs->invalidate(); // Fallback after replacement must read back live state.
+            const bool drawn = replace_draw(device, type, startVertex, count, color, selected.texture,
                                             selected.originalDetail, selected.detail);
-            if (selected.firstUse) m_auto.finish_first_use(color.Get(), start, drawn, selected.detail != nullptr);
+            if (selected.firstUse) m_auto.finish_first_use(color, start, drawn, selected.detail != nullptr);
             if (drawn) {
                 if(actualLevels) *actualLevels=selected.texture->GetLevelCount();
                 if (selected.blended) {
@@ -223,15 +225,15 @@ public:
 
         // Short negative cache avoids repeated locks on unrelated textures.
         // Positive matches retain a reference and are checked again next frame.
-        auto& miss = m_misses[(reinterpret_cast<uintptr_t>(color.Get()) >> 4) % m_misses.size()];
-        if (miss.texture == color.Get() && miss.retryFrame > m_stats.frames) return false;
+        auto& miss = m_misses[(reinterpret_cast<uintptr_t>(color) >> 4) % m_misses.size()];
+        if (miss.texture == color && miss.retryFrame > m_stats.frames) return false;
         size_t i = 0;
         for (; i < m_pairs.size(); ++i) {
-            if (matches(color.Get(), m_pairs[i].color, m_matches[i][0])) break;
+            if (matches(color, m_pairs[i].color, m_matches[i][0])) break;
         }
         if (i == m_pairs.size()) {
             const auto delay = m_checksThisFrame >= MaxChecksPerFrame ? 1u : 60u;
-            miss = {color.Get(), m_stats.frames + delay};
+            miss = {color, m_stats.frames + delay};
             return false;
         }
 
@@ -242,7 +244,7 @@ public:
         if (FAILED(device->GetTexture(1, detail.GetAddressOf())) ||
             !matches(detail.Get(), pair.detail, m_matches[i][1])) return false;
 
-        const bool drawn=replace_draw(device, type, startVertex, count, color.Get(), pair.color.texture.Get(),
+        const bool drawn=replace_draw(device, type, startVertex, count, color, pair.color.texture.Get(),
                             detail.Get(), m_mode == Mode::Pair ? pair.detail.texture.Get() : nullptr);
         if(drawn && actualLevels) *actualLevels=pair.color.texture->GetLevelCount();
         return drawn;

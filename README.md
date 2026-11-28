@@ -20,9 +20,9 @@ The separate `distance` addon remains compatible. VanaView's draw distance, obje
 2. If VanaView is loaded, run `/unload vanaview`. Extract the ZIP into your Ashita folder. It already contains `plugins/VanaView.dll`.
 3. Run `/load vanaview`, then `/vv` to open the settings in game.
 
-The settings window uses technical descriptions by default. Open **Quick guide** for a short guide, or enable **Friendly descriptions** for plain-language labels and help. This display preference is saved automatically for the next load and does not save the graphics profile. Keep **Draw distance** at **20 or lower** and **Object range** at **1.50x or lower** to limit the risk of low FPS.
+Open **Quick guide** in `/vv` for help choosing a setting. **Friendly descriptions** switches the controls, tooltips and guide to plain English. VanaView saves this preference immediately.
 
-Use **Disable effects** / **Enable effects** in the footer for a temporary comparison. This suspends VanaView effects without changing your saved profile or pending edits. Other plugins and graphics wrappers remain active. Reloading VanaView enables its effects again. The button waits at least three seconds between clicks and, with effects on, until queued mipmaps finish. Keep the camera still for the comparison.
+To compare the scene, keep the camera still and click **Disable effects**, then **Enable effects**. Your profile and pending edits are kept. Wait three seconds between clicks. If textures are still loading, VanaView asks you to try again in chat.
 
 ## What VanaView changes
 
@@ -30,12 +30,23 @@ Use **Disable effects** / **Enable effects** in the footer for a temporary compa
 
 | Setting | Default | What it changes |
 | --- | --- | --- |
-| **Draw distance** | 20 | Adjusts scenery draw distance. The slider runs from 1 to 40 in whole steps; 20 or lower is recommended. |
-| **Object range** | 1.25× | Extends the distance at which map objects such as trees and bushes appear. You can adjust it independently of **Draw distance**, from 1× to 4× in 0.25× steps. |
+| **Draw distance** | Zone preset | Controls how far you can see terrain such as hills and ridges. The slider runs from 1 to 40 in whole steps. |
+| **Object range** | Zone preset | Controls how far away map objects such as trees and rocks can appear. Adjust it from 1× to 4× in steps of 0.01×. Ctrl+click the slider to type a value. |
 | **Map LoD** | Full | **Full** uses the most detailed model available for visible map objects, reducing sudden changes as you approach. **Game** switches between models at the usual distances. |
-| **Enable extension** | On | On compatible maps, helps keep distant terrain in view as you turn the camera. For example, it can keep the mountains northwest of the Crag of Dem in view from more angles at Konschtat Highlands (H-6). |
+| **Enable terrain extension** | On | On compatible maps, helps keep distant terrain in view as you turn the camera. For example, it can keep the mountains northwest of the Crag of Dem in view from more angles at Konschtat Highlands (H-6). |
 
-Higher **Draw distance** and **Object range** can lower FPS, especially in areas with dense scenery. **Object range above 1.50× is not recommended.**
+Start with the zone preset. If FPS drops in an open area, try lowering **Draw distance** first. If it drops when you face dense scenery, try lowering **Object range**. Change one setting at a time at the same camera position to see which matters there.
+
+### Extra scenery and performance
+
+On supported maps, turn on **Enable terrain extension** to use **Supplemental fill**. Fill can draw scenery the game skipped. If the panel says *No eligible terrain pass detected yet*, VanaView has yet to see a pass where it can add scenery.
+
+| With Supplemental fill on | What to look for |
+| --- | --- |
+| **Supplemental fill size filter** | Skips extra objects that are small or appear small from the camera. Turn it off if grass or small leaves disappear. |
+| **Include far copies** | Draws extra copies marked by the map. In Yuhtunga, this can restore background branches and can cost FPS. Turning it off can also hide nearby foliage. |
+
+**Reuse draw queries** is on by default for all zones. VanaView reuses shader and texture information within a draw call, which reduces repeated renderer checks. You can toggle it under **Renderer (all zones)** to compare the same view. The effect on FPS varies by scene.
 
 ### Texture shimmer
 
@@ -56,7 +67,19 @@ Set **Shadows** in the game to **High** for detailed silhouettes or **Off** to d
 
 ## Per-zone settings
 
-New installations start with one global profile and an **Object range** of **1.25x**. Updating keeps saved ranges and existing zone profiles.
+**Use zone profiles** starts on for new installs and when upgrading from v2.13. The first time you visit a zone after upgrading, its preset sets the two distances and the terrain options specified below, even if you previously saved different values there. Your saved fog, map detail and mipmap choices carry over.
+
+| Zone group | Draw distance | Object range | Supplemental fill | Size filter | Include far copies |
+| --- | ---: | ---: | --- | --- | --- |
+| Original | 16 | 2× | On | Off | On |
+| Rise of the Zilart | 5 | 2× | On | On | On |
+| Chains of Promathia | 12 | 3× | On | Off | On |
+| Treasures of Aht Urhgan | 1 | 2× | On | Off | Global |
+| Wings of the Goddess | 5 | 2× | On | Off | Off |
+| Abyssea | 17 | 1.5× | On | Off | Global |
+| Adoulin and other areas | 1 | 3× | Global | Global | Global |
+
+**Global** means the zone follows your global setting. Original and Rise of the Zilart presets turn terrain extension on. Other groups follow the global extension setting. The factory global defaults turn on terrain extension, supplemental fill and its size filter, and leave far copies off.
 
 **To edit global settings while using zone profiles**
 
@@ -64,9 +87,9 @@ New installations start with one global profile and an **Object range** of **1.2
 2. Edit the global values and click **Apply**.
 3. Turn **Use zone profiles** back on and click **Apply** again.
 
-With zone profiles enabled, edits to visibility, terrain extension and mipmaps apply to the current zone. Zones without a custom profile inherit the global settings. Edits preview immediately. Click **Apply** to save before closing the window or switching profiles. To remove the current zone's override, choose **Use global defaults for this zone** and click **Apply**.
+With zone profiles on, changes preview immediately in the current zone. Click **Apply** to keep them. **Restore zone defaults** followed by **Apply** removes that zone’s custom profile and restores its expansion preset over your global settings.
 
-Shadows apply across zones. Under Terrain, **Enable extension** edits the global default or the current zone according to the selected profile. An existing zone exclusion appears unchecked when editing that zone. Check the box and click **Apply** to enable the extension there. VanaView stores preferences in `config/plugins/VanaView.ini`.
+An existing terrain exclusion can keep **Enable terrain extension** unchecked in a zone. Check it and click **Apply** to enable the extension there. Shadows and **Reuse draw queries** apply across all zones. Profiles are stored in `config/plugins/VanaView.ini` under your Ashita folder.
 
 ## In-game examples
 
@@ -102,13 +125,13 @@ Look at the orange trees on the left and the ridge beyond the fence. With **Game
 - `/vv coverage` toggles the green mipmap overlay. Use `on`, `off` or `status` for explicit control.
 - With dgVoodoo, set **DirectX → Mipmapping** to **App driven**. Trilinear and 8× anisotropic filtering have been tested. VanaView reuses generated ground mipmaps from a local disk cache capped at 64 MiB.
 - **Reset global settings** in global mode previews factory graphics defaults, including shadows. Click **Apply** to save. Saved zone profiles, terrain exclusions and the description preference are kept.
-- **Reset all settings** in `/vv` asks for confirmation, then previews the defaults and turns off zone profiles. Click **Apply** to reset the interface preference and clear every saved zone profile and terrain exclusion, including zones you are not in. Press **Esc** or choose **Cancel** to keep your settings.
+- **Reset all settings** previews factory defaults with zone profiles on. Click **Apply** to clear saved zone profiles and terrain exclusions and restore technical descriptions. To leave the confirmation dialog without previewing a reset, press **Esc** or choose **Cancel**.
 
 Updating from v2.12? Move individual graphics settings and resets from chat macros to the settings window. The old distance, object range, LoD, fog, zone, terrain, foliage and reset commands have been removed.
 
 ### Reporting a stutter
 
-Open `/vv` and click **Diagnostic report** soon after the stutter. The chat message gives you the filename under `logs/VanaView` in your Ashita folder. The report contains up to 900 recent frame intervals, zone IDs, graphics settings and mipmap cache counters. You can review the local text file and attach it to an [issue](https://github.com/By-T0r/VanaView/issues) with a short description of what you were doing in game.
+Open `/vv` and click **Diagnostic report** (**Save report** with Friendly descriptions) soon after the stutter. The chat message gives you the filename under `logs/VanaView` in your Ashita folder. The report contains up to 900 recent frame intervals, zone IDs, graphics settings and mipmap cache counters. You can review the local text file and attach it to an [issue](https://github.com/By-T0r/VanaView/issues) with a short description of what you were doing in game.
 
 ## Rendering scope
 

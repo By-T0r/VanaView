@@ -11,12 +11,20 @@ inline uintptr_t worldReturn = 0, entityReturn = 0;
 inline uintptr_t fogReturn0 = 0, fogReturn1 = 0, fogReturn2 = 0;
 inline float nativeWorld = 1, nativeEntity = 1;
 inline volatile long enabled = 0;
+// The direct map-placement caller only. The world radius uses a different caller.
+inline uintptr_t placementReturn = 0;
+inline volatile long placementEnabled = 0;
 
 #define FOG_SCALE_HOOK(name, address, nativeValue, continuation) \
 __declspec(naked) inline void name() { \
     __asm { pushfd } \
     __asm { push eax } \
-    __asm { cmp dword ptr [enabled], 0 } \
+    __asm { cmp dword ptr [placementEnabled], 0 } \
+    __asm { je check_fog } \
+    __asm { mov eax, dword ptr [esp + 8] } \
+    __asm { cmp eax, dword ptr [placementReturn] } \
+    __asm { je native_scale } \
+    __asm { check_fog: cmp dword ptr [enabled], 0 } \
     __asm { je live_scale } \
     __asm { mov eax, dword ptr [esp + 8] } \
     __asm { cmp eax, dword ptr [fogReturn0] } \

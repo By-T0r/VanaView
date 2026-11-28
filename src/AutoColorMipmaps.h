@@ -2,6 +2,7 @@
 
 #include "Dxt3Mipmaps.h"
 #include "MipmapDiskCache.h"
+#include "DrawInputs.h"
 #include <atomic>
 #include <chrono>
 #include <optional>
@@ -156,37 +157,46 @@ public:
     }
 
     // Keep compatible fixed-function ground on its persistent cache while it warms.
-    static bool uses_fixed_ground_cache(IDirect3DDevice8* device, D3DPRIMITIVETYPE type)
+    static bool uses_fixed_ground_cache(IDirect3DDevice8* device, D3DPRIMITIVETYPE type, DrawInputs* inputs=nullptr)
     {
-        if (type != D3DPT_TRIANGLESTRIP || !describe_pass(device, type, true).valid || !uses_mips(device))
+        if (type != D3DPT_TRIANGLESTRIP) return false;
+        const auto pass = describe_pass(device, type, true, inputs);
+        if (!pass.valid || !uses_mips(device))
             return false;
         Source color, detail;
         D3DSURFACE_DESC desc{};
-        return SUCCEEDED(device->GetTexture(0, color.GetAddressOf())) && eligible_color(color.Get(), desc) &&
-            SUCCEEDED(device->GetTexture(1, detail.GetAddressOf())) && !detail;
+        IDirect3DBaseTexture8 *base{}, *secondary{};
+        const bool eligible = SUCCEEDED(DrawInputs::texture(device,0,color,base,inputs)) && eligible_color(base,desc) &&
+            SUCCEEDED(DrawInputs::texture(device,1,detail,secondary,inputs)) && !secondary;
+        if (inputs && eligible && !pass.shader) {
+            inputs->fixedGround = true;
+            inputs->fixedBlended = pass.blended;
+        }
+        return eligible;
     }
 
     Selection select(IDirect3DDevice8* device, D3DPRIMITIVETYPE type, IDirect3DBaseTexture8* color, bool cacheOnly,
-                     bool useDetail, bool useBlend)
+                     bool useDetail, bool useBlend, DrawInputs* inputs=nullptr)
     {
         const auto found = m_cache.find(color);
         if (found == m_cache.end()) {
-            if (!cacheOnly && queue_has_space(false) && !requested(color, false)) consider(device, type, color);
+            if (!cacheOnly && queue_has_space(false) && !requested(color, false)) consider(device, type, color, inputs);
             return {};
         }
 
         auto& entry = found->second;
         if (m_frame - entry.checked > RecheckInterval + EntryLimit) return {};
-        const auto pass = describe_pass(device, type, useBlend);
+        const auto pass = describe_pass(device, type, useBlend, inputs);
         if (!pass.valid || entry.material.shader != pass.shader || (pass.blended && !entry.used) ||
-            !uses_mips(device)) return {};
+            (!(inputs && inputs->fixedGround) && !uses_mips(device))) return {};
         Source detail;
-        if (FAILED(device->GetTexture(1, detail.GetAddressOf())) || detail.Get() != entry.material.detail.Get())
+        IDirect3DBaseTexture8* boundDetail{};
+        if (FAILED(DrawInputs::texture(device,1,detail,boundDetail,inputs)) || boundDetail != entry.material.detail.Get())
             return {};
         entry.seen = m_frame;
 
         IDirect3DTexture8* detailMip = nullptr;
-        if (useDetail && detail && uses_mips(device, 1)) {
+        if (useDetail && boundDetail && uses_mips(device, 1)) {
             if (!pass.blended || entry.detailUsed) detailMip = entry.detailReplacement.Get();
             if (!pass.blended && !detailMip && !cacheOnly && m_frame >= entry.detailRetry &&
                 queue_has_space(true) && !requested(color, true)) {
@@ -288,10 +298,12 @@ private:
             SUCCEEDED(device->GetTextureStageState(1, D3DTSS_COLOROP, &nextOp)) && nextOp == D3DTOP_DISABLE;
     }
 
-    static DrawPass describe_pass(IDirect3DDevice8* device, D3DPRIMITIVETYPE type, bool useBlend)
+    static DrawPass describe_pass(IDirect3DDevice8* device, D3DPRIMITIVETYPE type, bool useBlend, DrawInputs* inputs=nullptr)
     {
+        if (inputs && inputs->fixedGround && type == D3DPT_TRIANGLESTRIP)
+            return {0, inputs->fixedBlended, useBlend || !inputs->fixedBlended};
         DWORD ps = 0, depth = 0, write = 0, blend = 0, alpha = 0;
-        if (FAILED(device->GetPixelShader(&ps)) ||
+        if (FAILED(DrawInputs::pixel(device,ps,inputs)) ||
             !(ps ? type == D3DPT_TRIANGLELIST :
                    type == D3DPT_TRIANGLESTRIP && fixed_function_terrain(device)) ||
             FAILED(device->GetRenderState(D3DRS_ZENABLE, &depth)) || !depth ||
@@ -376,7 +388,7 @@ private:
             eligible_dimension(desc.Height) && size_t(desc.Width) * desc.Height <= MaxPixels;
     }
 
-    void consider(IDirect3DDevice8* device, D3DPRIMITIVETYPE type, IDirect3DBaseTexture8* color)
+    void consider(IDirect3DDevice8* device, D3DPRIMITIVETYPE type, IDirect3DBaseTexture8* color, DrawInputs* inputs)
     {
         const auto& skip = skip_slot(color);
         if ((skip.color == color && skip.until > m_frame) || m_attempts >= 4) return;
@@ -385,21 +397,23 @@ private:
             skip_slot(color) = {color, m_frame + 120};
             return;
         }
-        const auto pass = describe_pass(device, type, false);
-        if (!pass.valid || !uses_mips(device)) return;
+        const auto pass = describe_pass(device, type, false, inputs);
+        if (!pass.valid || (!(inputs && inputs->fixedGround) && !uses_mips(device))) return;
         ++m_attempts;
         Source detail;
-        if (FAILED(device->GetTexture(1, detail.GetAddressOf()))) return;
+        IDirect3DBaseTexture8* boundDetail{};
+        if (FAILED(DrawInputs::texture(device,1,detail,boundDetail,inputs))) return;
         const bool validDetail = pass.shader ?
-            detail.Get() != color && Dxt3::describe(detail.Get(), detailDesc) &&
+            boundDetail != color && Dxt3::describe(boundDetail, detailDesc) &&
                 detailDesc.Width == colorDesc.Width && detailDesc.Height == colorDesc.Height :
-            !detail;
+            !boundDetail;
         if (!validDetail) {
             skip_slot(color) = {color, m_frame + 120};
             return;
         }
         Source original;
         original = color;
+        if (inputs) detail = boundDetail;
         enqueue({{std::move(original), std::move(detail),
                   Dxt3::Layout(colorDesc.Width, colorDesc.Height), pass.shader}, false});
     }

@@ -1,4 +1,5 @@
 #pragma once
+#include "DrawInputs.h"
 #include "Dxt3Mipmaps.h"
 #include <d3d8/includes/d3dx8.h>
 #include <map>
@@ -19,7 +20,7 @@ class SceneryMipmaps {
         Dxt3::Texture chain;
         D3DSURFACE_DESC desc{};
         Palette palette{};
-        unsigned cutoff=0, next=0;
+        unsigned cutoff=0, next=0, levels=0;
         uint64_t seen=0, checked=0, stamp=0;
         size_t bytes=0;
         double coverage=0, scale=1;
@@ -40,9 +41,9 @@ class SceneryMipmaps {
         UINT n=0;
         return SUCCEEDED(d->GetCurrentTexturePalette(&n)) && SUCCEEDED(d->GetPaletteEntries(n,entries.data()));
     }
-    static bool world(IDirect3DDevice8* d,DWORD& ps) {
+    static bool world(IDirect3DDevice8* d,DWORD& ps,DrawInputs* inputs) {
         DWORD vs=0,z=0;
-        if(FAILED(d->GetVertexShader(&vs)) || FAILED(d->GetPixelShader(&ps)) ||
+        if(FAILED(d->GetVertexShader(&vs)) || FAILED(DrawInputs::pixel(d,ps,inputs)) ||
            FAILED(d->GetRenderState(D3DRS_ZENABLE,&z)) || !z) return false;
         constexpr DWORD fixed=D3DFVF_XYZ|D3DFVF_NORMAL|D3DFVF_DIFFUSE|D3DFVF_TEX1;
         if(vs==fixed || vs==(fixed-D3DFVF_TEX1+D3DFVF_TEX2)) return true;
@@ -186,7 +187,7 @@ class SceneryMipmaps {
     static bool top(IDirect3DDevice8* d,Entry& e) {
         Surface from,to;
         return fingerprint(e,e.stamp) && SUCCEEDED(d->CreateTexture(e.desc.Width,e.desc.Height,0,0,D3DFMT_A8R8G8B8,D3DPOOL_MANAGED,e.chain.GetAddressOf())) &&
-            e.chain->GetLevelCount()>1 &&
+            (e.levels=e.chain->GetLevelCount())>1 &&
             SUCCEEDED(static_cast<IDirect3DTexture8*>(e.source.Get())->GetSurfaceLevel(0,from.GetAddressOf())) &&
             SUCCEEDED(e.chain->GetSurfaceLevel(0,to.GetAddressOf())) &&
             SUCCEEDED(D3DXLoadSurfaceFromSurface(to.Get(),nullptr,nullptr,from.Get(),
@@ -197,7 +198,7 @@ class SceneryMipmaps {
         auto it=cache.find(id);
         if(it!=cache.end()) {
             Entry& e=it->second; e.seen=frame;
-            if(e.failed || !e.chain || e.next<e.chain->GetLevelCount() || frame-e.checked>480 || key->GetLOD()!=0) return nullptr;
+            if(e.failed || !e.chain || e.next<(reuseDrawQueries ? e.levels : e.chain->GetLevelCount()) || frame-e.checked>480 || key->GetLOD()!=0) return nullptr;
             if(paletted(e.desc.Format)) {
                 Palette current;
                 if(!palette(d,current)) return nullptr;
@@ -228,6 +229,7 @@ class SceneryMipmaps {
         return nullptr;
     }
 public:
+    bool reuseDrawQueries=true;
     bool groundEnabled=true, foliageEnabled=true;
     uint64_t generated=0,draws=0,cutouts=0,failed=0;
     bool pending() const {
@@ -274,9 +276,9 @@ public:
             }
         }
     }
-    template<class Draw> bool draw(IDirect3DDevice8* d,D3DPRIMITIVETYPE type,Draw submit,unsigned* levels=nullptr) {
+    template<class Draw> bool draw(IDirect3DDevice8* d,D3DPRIMITIVETYPE type,Draw submit,unsigned* levels=nullptr,DrawInputs* inputs=nullptr) {
         DWORD ps=0;
-        if(busy || restoreFailed || !d || (type!=D3DPT_TRIANGLELIST && type!=D3DPT_TRIANGLESTRIP && type!=D3DPT_TRIANGLEFAN) || !world(d,ps)) return false;
+        if(busy || restoreFailed || !d || (type!=D3DPT_TRIANGLELIST && type!=D3DPT_TRIANGLESTRIP && type!=D3DPT_TRIANGLEFAN) || !world(d,ps,inputs)) return false;
         struct Binding {Base original; Dxt3::Texture replacement; DWORD stage,filter;bool filterChanged=false;};
         std::array<Binding,8> saved{};
         const auto threshold=alpha_cutoff(d);
@@ -288,12 +290,13 @@ public:
             DWORD op=0,filter=0;
             if(!ps && (FAILED(d->GetTextureStageState(stage,D3DTSS_COLOROP,&op)) || op==D3DTOP_DISABLE)) break;
             Base t;
-            if(FAILED(d->GetTexture(stage,t.GetAddressOf())) || !t ||
+            IDirect3DBaseTexture8* bound{};
+            if(FAILED(DrawInputs::texture(d,stage,t,bound,inputs)) || !bound ||
                FAILED(d->GetTextureStageState(stage,D3DTSS_MIPFILTER,&filter))) continue;
-            Entry* e=select(d,t.Get(),stage==0?cutoff:0);
+            Entry* e=select(d,bound,stage==0?cutoff:0);
             if(!e) continue;
             // Finish all selecting (which can allocate) before changing device state.
-            saved[used++]={t,e->chain,stage,filter,false};
+            saved[used++]={Base(bound),e->chain,stage,filter,false};
         }
         if(!used) return false;
         unsigned bound=0;

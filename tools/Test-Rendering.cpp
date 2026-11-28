@@ -522,7 +522,13 @@ struct TerrainRoutingTest {
                 if (terrain.automatic().pending())
                     CHECK(!plugin->Direct3DDrawPrimitive(D3DPT_TRIANGLESTRIP,0,1));
             }
-            CHECK(plugin->Direct3DDrawPrimitive(D3DPT_TRIANGLESTRIP,0,1));
+            for (bool reuse : {false,true,false}) {
+                plugin->m_scenery.reuseDrawQueries=reuse;
+                CHECK(plugin->Direct3DDrawPrimitive(D3DPT_TRIANGLESTRIP,0,1));
+                Microsoft::WRL::ComPtr<IDirect3DBaseTexture8> original;
+                CHECK(SUCCEEDED(device->GetTexture(0,original.GetAddressOf())) && original.Get()==color.Get());
+            }
+            plugin->m_scenery.reuseDrawQueries=true;
             const auto& stats=terrain.automatic().stats();
             CHECK(stats.diskWrites==1 && stats.diskMisses==1 && stats.diskHits==visit);
             CHECK(plugin->m_scenery.generated==0);

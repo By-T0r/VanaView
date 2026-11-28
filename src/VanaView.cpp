@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 
+#include "ZonePresets.h"
 #include "Ashita.h"
 #include "TerrainMipmaps.h"
 #include "FogDistanceScale.h"
@@ -283,19 +284,18 @@ namespace
     constexpr float kDrawDistanceSliderPower = 2.0f;
     constexpr float kDefaultDrawDistanceSlider = 20.0f;
     constexpr float kDefaultPropRange = 1.25f;
+    constexpr float kMaxPropRange = 4.0f;
     constexpr float kLodRangeMin = 0.25f;
     constexpr float kLodRangeMax = 10.0f;
-    constexpr int kConfigVersion = 9;
+    constexpr int kConfigVersion = 10;
     constexpr const char* kZoneProfilesHelp =
-        "Saves draw distance, object range, map LoD, fog and the three Terrain settings per zone. "
-        "Zones without a saved profile use the global profile until you save settings for that zone.";
+        "Each zone starts with its expansion preset and your global preferences. Apply saves edits to the current zone. Shadows and renderer settings are global.";
     constexpr const char* kDistanceHelp =
-        "Adjusts scenery draw distance. In Distance fog mode, "
-        "the game's fog range is still linked to this raised distance. Recommended: 20 or lower.";
+        "Sets terrain draw distance from 1 to 40. Distance fog scales with this setting. Use Object range for trees and other map objects.";
     constexpr const char* kLodModeHelp =
-        "Game uses native detail transitions. Full keeps high-detail models visible.";
+        "Game switches map models with distance. Full selects the highest available detail for visible models.";
     constexpr const char* kFogModeHelp =
-        "Game uses the original fog distance for the current weather. Distance ties fog to your draw distance.";
+        "Game keeps the weather-dependent fog range. Distance scales that range with Draw distance.";
     float g_lodRangeScaleSq = 1.0f;
     uintptr_t g_lodRangeReturn0 = 0;
     uintptr_t g_lodRangeReturn1 = 0;
@@ -320,11 +320,9 @@ namespace
         0xD9, 0x1C, 0x24, 0x50, 0x51, 0x56, 0x8B, 0xCD, 0xE8, 0xD7, 0x64, 0x00, 0x00,
     };
 
-    uintptr_t g_terrainGroupReturn = 0;
-    // Lower 16 bits: Ashita zone ID. Bit 16: bypass permitted in this zone.
+    // Lower 16 bits: Ashita zone ID. Bit 16: supplemental terrain fill enabled in this zone.
     volatile LONG g_terrainGroupPolicy = 0;
     constexpr uint32_t TerrainGroupSelectRva = 0x0017C2A8;
-    constexpr uint32_t TerrainGroupHookLength = 6;
     constexpr uint8_t TerrainGroupSelect[] = {
         0x8B, 0x44, 0x24, 0x20, 0x3B, 0xC3, // mov eax, [esp+20h]; cmp eax, ebx
         0x0F, 0x84, 0xD1, 0x00, 0x00, 0x00, // Jump to the normal spatial traversal if no group is selected.
@@ -396,13 +394,13 @@ namespace
 
     float draw_distance_to_slider(const float value)
     {
-        const float normalized = clamp_float((value - kDefaultDrawDistance) / (kMaxDrawDistance - kDefaultDrawDistance), 0.0f, 1.0f);
+        const float normalized = std::max(0.0f, (value - kDefaultDrawDistance) / (kMaxDrawDistance - kDefaultDrawDistance));
         return 1.0f + (std::pow(normalized, 1.0f / kDrawDistanceSliderPower) * 99.0f);
     }
 
     float slider_to_draw_distance(const float value)
     {
-        const float normalized = clamp_float((clamp_float(std::round(value), 1.0f, kDistanceSliderMax) - 1.0f) / 99.0f, 0.0f, 1.0f);
+        const float normalized = (clamp_float(std::round(value), 1.0f, float(kDistanceSliderMax)) - 1.0f) / 99.0f;
         return kDefaultDrawDistance + (std::pow(normalized, kDrawDistanceSliderPower) * (kMaxDrawDistance - kDefaultDrawDistance));
     }
 
@@ -466,31 +464,31 @@ extern "C" __declspec(naked) void vanaview_terrain_range_hook()
     }
 }
 
-extern "C" __declspec(naked) void vanaview_terrain_group_hook()
+// The native minimum compares the authored distance with a world-distance cap.
+// Supply the authored value on both sides only for placements with their own distance.
+using FogDistanceScale::placementEnabled;
+static uintptr_t g_placementCapReturn = 0;
+extern "C" __declspec(naked) void vanaview_placement_cap()
 {
     __asm {
-        mov eax, dword ptr [esp + 0x20]
-        push edx
-        mov edx, dword ptr [ebp + 0x3C] // Main zone ID, shared by its submaps.
-        test edx, edx
-        jz finish_group_selection
-        cmp eax, ebx
-        je finish_group_selection
-        cmp dword ptr [esi - 4], ebx
-        je finish_group_selection
-        cmp dword ptr [esi], ebx // Quadtree for the current layout.
-        je finish_group_selection // Preserve groups when the alternative is a full scan.
-        or edx, 0x10000
-        cmp edx, dword ptr [g_terrainGroupPolicy]
-        jne finish_group_selection // Also covers a mismatch during a zone transition.
-        mov eax, ebx // Satisfy the client's original branch to the quadtree.
-        mov dword ptr [esp + 0x24], ebx // Consume the selection as the grouped path would.
-    finish_group_selection:
-        pop edx
-        cmp eax, ebx
-        jmp dword ptr [g_terrainGroupReturn]
+        jz world_cap
+        pushfd
+        cmp dword ptr [placementEnabled], 0
+        je restore_world
+        popfd
+        fld dword ptr [esi + 39428h]
+        fmul dword ptr [ebp + 0d0h]
+        jmp dword ptr [g_placementCapReturn]
+    restore_world:
+        popfd
+    world_cap:
+        fld dword ptr [esi + 39424h]
+        jmp dword ptr [g_placementCapReturn]
     }
 }
+
+#include <chrono>
+#include "TerrainFill.h"
 
 class VanaView final : public IPlugin
 {
@@ -499,7 +497,7 @@ public:
     const char* GetAuthor(void) const override { return "rockerudon and By-T0r"; }
     const char* GetDescription(void) const override { return "Tunes world draw distance, map LoD, fog, and ground texture filtering."; }
     const char* GetLink(void) const override { return ""; }
-    double GetVersion(void) const override { return 2.13; }
+    double GetVersion(void) const override { return 2.14; }
     // The standard Addons plugin uses priority 0. Block conflicting commands before Lua runs.
     int32_t GetPriority(void) const override { return -1; }
 
@@ -512,6 +510,11 @@ public:
     bool Initialize(IAshitaCore* core, ILogManager*, const uint32_t) override
     {
         m_core = core;
+        if (::GetModuleHandleW(L"VanaViewLab.dll")) {
+            chat("Unload VanaViewLab before loading VanaView.");
+            m_core=nullptr;
+            return false;
+        }
         build_config_path();
         if (m_core && m_core->GetInstallPath()) {
             try {
@@ -531,17 +534,21 @@ public:
         apply_lod_mode();
         apply_terrain_profile();
         set_prop_range(m_propRange);
-        chat("VanaView %.2f loaded. Use /vv to configure.", GetVersion());
+        m_loadNoticePending = true;
         return true;
     }
 
     void Release(void) override
     {
+        if (!m_core) return;
         m_scenery.clear();
         if (!m_shadows.reset(shadow_client())) chat("Could not restore native shadows; restart the client.");
+        ::InterlockedExchange(&FogDistanceScale::placementEnabled, 0);
+        restore_patch(m_placementCap);
         restore_patch(m_terrainRangePatch);
         ::InterlockedExchange(&g_terrainGroupPolicy, 0);
-        restore_patch(m_terrainGroupPatch);
+        restore_patch(m_fillList);
+        restore_patch(m_fillNode);
         ::InterlockedExchange(&FogDistanceScale::enabled, 0);
         restore_patch(m_fogScaleWorld);
         restore_patch(m_fogScaleEntity);
@@ -635,7 +642,7 @@ public:
                 chat("Shadow override unavailable. Unload standalone NormalShadows and check the client version.");
             }
         }
-        if (m_terrainGroupPatch.patched && isRenderingBackBuffer)
+        if (m_fillList.patched && isRenderingBackBuffer)
             update_terrain_group_zone(get_current_zone());
 
     }
@@ -647,8 +654,14 @@ public:
         UNREFERENCED_PARAMETER(hDestWindowOverride);
         UNREFERENCED_PARAMETER(pDirtyRegion);
 
+        // Ashita announces a successful load after Initialize returns.
+        if (std::exchange(m_loadNoticePending, false))
+            chat("VanaView %.2f loaded. Use /vv to configure.", GetVersion());
+
         const auto presentTime = FrameClock::now();
         const auto zone = get_current_zone();
+        ::InterlockedExchange(&FogDistanceScale::placementEnabled,
+            zone != 0 && m_effectsEnabled && m_placementCap.patched && m_fogScaleWorld.patched);
         remember_frame(presentTime, zone);
         update_zone_profile(zone);
         if (m_zoneDistancePending) {
@@ -692,15 +705,17 @@ public:
     bool Direct3DDrawPrimitive(D3DPRIMITIVETYPE primitiveType, UINT startVertex, UINT primitiveCount) override
     {
         if (!m_effectsEnabled) return false;
+        DrawInputs shared;
+        auto* inputs=m_scenery.reuseDrawQueries ? &shared : nullptr;
         DWORD shader=0;
         if (m_device && m_scenery.groundEnabled && m_mipmaps.mode()==TerrainMipmaps::Mode::Auto &&
-            SUCCEEDED(m_device->GetPixelShader(&shader))) {
-            if (!shader && AutoColorMipmaps::uses_fixed_ground_cache(m_device,primitiveType))
-                return m_mipmaps.draw(m_device,primitiveType,startVertex,primitiveCount);
-            if (shader && m_mipmaps.draw(m_device,primitiveType,startVertex,primitiveCount))
+            SUCCEEDED(DrawInputs::pixel(m_device,shader,inputs))) {
+            if (!shader && AutoColorMipmaps::uses_fixed_ground_cache(m_device,primitiveType,inputs))
+                return m_mipmaps.draw(m_device,primitiveType,startVertex,primitiveCount,nullptr,inputs);
+            if (shader && m_mipmaps.draw(m_device,primitiveType,startVertex,primitiveCount,nullptr,inputs))
                 return true;
         }
-        return draw_scenery(primitiveType,[&]{return m_device->DrawPrimitive(primitiveType,startVertex,primitiveCount);});
+        return draw_scenery(primitiveType,[&]{return m_device->DrawPrimitive(primitiveType,startVertex,primitiveCount);},inputs);
     }
 
     bool Direct3DDrawIndexedPrimitive(D3DPRIMITIVETYPE type, UINT minIndex, UINT vertices, UINT start, UINT count) override
@@ -721,13 +736,13 @@ private:
     std::vector<int> m_coverageRequests;
     SceneryMipmaps m_scenery;
     template<class Draw>
-    bool draw_scenery(D3DPRIMITIVETYPE type,Draw submit) {
+    bool draw_scenery(D3DPRIMITIVETYPE type,Draw submit,DrawInputs* inputs=nullptr) {
         if(!m_effectsEnabled || m_mipmaps.mode()!=TerrainMipmaps::Mode::Auto || !m_currentZoneId) {
             return false;
         }
         try {
             auto markedDraw=[&]{return m_mipmaps.coverage.submit(m_device,submit);};
-            return m_scenery.draw(m_device,type,markedDraw);
+            return m_scenery.draw(m_device,type,markedDraw,nullptr,inputs);
         }
         catch(const std::bad_alloc&) { m_scenery.clear(); return false; }
     }
@@ -753,6 +768,7 @@ private:
                 return false;
             }
             m_effectsEnabled=false;
+            ::InterlockedExchange(&FogDistanceScale::placementEnabled, 0);
             ::InterlockedExchange(&FogDistanceScale::enabled,0);
             publish_terrain_group_policy();
             return true;
@@ -781,7 +797,11 @@ private:
                 (m_mipmaps.automatic().pending() || m_scenery.pending())));
     }
     void toggle_effects_from_ui(uint64_t now=GetTickCount64()) {
-        if (comparison_wait_seconds(now) || comparison_mipmaps_pending()) return;
+        if (comparison_wait_seconds(now)) return;
+        if (comparison_mipmaps_pending()) {
+            chat("Textures are still loading. Try the comparison again in a moment.");
+            return;
+        }
         if (set_effects_enabled(!m_effectsEnabled))
             m_effectsToggleReadyAt=now+3000;
     }
@@ -809,8 +829,8 @@ private:
     {
         try {
             std::string message;
-            m_mipmaps.start_ground_mipmaps(m_device, message);
-            if (!message.empty()) chat("%s", message.c_str());
+            if (!m_mipmaps.start_ground_mipmaps(m_device, message) && !message.empty())
+                chat("%s", message.c_str());
         } catch (...) {
             m_mipmaps.stop();
             chat("Scenery mipmaps could not initialize.");
@@ -867,6 +887,8 @@ private:
             lod_mode_name(),
             static_cast<double>(m_lodRangeScale),
             (m_worldDistanceAddress != 0 && m_entityDistanceAddress != 0) ? "ok" : "missing");
+        chat("Object range %.2fx, supplemental fill %s.",static_cast<double>(m_propRange),
+            (g_terrainGroupPolicy & 0x10000) ? "enabled" : "off");
         print_fog_status();
     }
 
@@ -888,6 +910,8 @@ private:
     void apply_active_fog_mode()
     {
         ::InterlockedExchange(&FogDistanceScale::enabled, 0);
+        if (m_effectsEnabled && install_native_fog_scale())
+            install_placement_cap();
         if (m_effectsEnabled && m_fogMode == FogMode::Game) {
             if (install_native_fog_scale())
                 ::InterlockedExchange(&FogDistanceScale::enabled, 1);
@@ -896,14 +920,9 @@ private:
         }
     }
 
-    void show_help_marker(IGuiManager* gui, const char* text)
+    void show_item_help(IGuiManager* gui, const char* text)
     {
-        if (gui == nullptr || text == nullptr)
-            return;
-
-        gui->SameLine(0.0f, 4.0f);
-        gui->TextDisabled("(?)");
-        if (!gui->IsItemHovered())
+        if (!gui->IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
             return;
 
         gui->BeginTooltip();
@@ -911,6 +930,13 @@ private:
         gui->TextWrapped("%s", text);
         gui->PopTextWrapPos();
         gui->EndTooltip();
+    }
+
+    void show_help_marker(IGuiManager* gui, const char* text)
+    {
+        gui->SameLine(0.0f, 4.0f);
+        gui->TextDisabled("(?)");
+        show_item_help(gui, text);
     }
 
     int push_theme(IGuiManager* gui)
@@ -968,6 +994,7 @@ private:
         FogMode fog;
         bool zones, terrain, ground, foliage, simple, excluded;
         shadows::TerrainRange shadowRange;
+        bool fill, filter, farCopies;
         bool operator==(const SettingsDraft&) const = default;
     };
     std::optional<SettingsDraft> m_uiDraft;
@@ -993,7 +1020,7 @@ private:
     SettingsDraft current_settings() const {
         return {m_drawDistance,m_propRange,m_lodRangeScale,m_lodMode,m_fogMode,m_useZoneProfiles,
             m_terrainGroupsEnabled,m_scenery.groundEnabled,m_scenery.foliageEnabled,m_shadows.simple,
-            m_terrainGroupZoneExcluded,m_shadows.requested};
+            m_terrainGroupZoneExcluded,m_shadows.requested,m_fillEnabled,terrainfill::sizeFilterEnabled,terrainfill::includeFarCopies};
     }
     void assign_settings(const SettingsDraft& d) {
         m_drawDistance=d.distance; m_propRange=d.range; m_lodRangeScale=d.lodRange;
@@ -1001,12 +1028,23 @@ private:
         m_terrainGroupsEnabled=d.terrain; m_scenery.groundEnabled=d.ground;
         m_scenery.foliageEnabled=d.foliage; m_shadows.simple=d.simple;
         m_terrainGroupZoneExcluded=d.excluded; m_shadows.requested=d.shadowRange;
+        m_fillEnabled=d.fill; terrainfill::sizeFilterEnabled=d.filter; terrainfill::includeFarCopies=d.farCopies;
+    }
+    static void apply_preset(SettingsDraft& d, uint16_t zoneId) {
+        const auto preset=zonepresets::for_zone(zoneId);
+        d.distance=slider_to_draw_distance(float(preset.distance));
+        d.range=preset.range;
+        d.terrain=preset.terrainExtension.value_or(d.terrain);
+        d.fill=preset.fill.value_or(d.fill);
+        d.filter=preset.filter.value_or(d.filter);
+        d.farCopies=preset.farCopies.value_or(d.farCopies);
     }
     SettingsDraft profile_draft(bool zones, bool globalOnly=false) {
         const auto saved=current_settings();
         load_global_profile(kConfigVersion);
         if(zones && !globalOnly && m_currentZoneId) load_zone_profile(m_currentZoneId);
         auto result=current_settings(); result.zones=zones;
+        if (zones && globalOnly && m_currentZoneId) apply_preset(result,m_currentZoneId);
         assign_settings(saved);
         return result;
     }
@@ -1019,7 +1057,7 @@ private:
         if (!set_prop_range(desired.range)) return false;
         if (!m_uiSaved) m_uiSaved=before;
         assign_settings(desired);
-        apply_loaded_profile();
+        apply_loaded_profile(desired.ground != before.ground || desired.foliage != before.foliage);
         m_terrainGroupZoneExcluded=desired.excluded;
         publish_terrain_group_policy();
         m_shadowUpdate=true;
@@ -1028,9 +1066,10 @@ private:
     void discard_ui_preview(bool updateRuntime=true) {
         if (m_uiSaved) {
             const auto saved=*m_uiSaved;
+            const bool mipSettingsChanged=saved.ground != m_scenery.groundEnabled || saved.foliage != m_scenery.foliageEnabled;
             assign_settings(saved);
             if (updateRuntime) {
-                apply_loaded_profile();
+                apply_loaded_profile(mipSettingsChanged);
                 m_terrainGroupZoneExcluded=saved.excluded;
                 publish_terrain_group_policy();
                 m_shadowUpdate=true;
@@ -1040,10 +1079,12 @@ private:
     }
     SettingsDraft default_graphics_settings(bool excluded) const {
         return SettingsDraft{default_draw_distance(),kDefaultPropRange,1.0f,LodMode::High,FogMode::Game,
-            false,true,true,true,shadows::NormalShadows::defaultSimple,excluded,shadows::NormalShadows::defaultRange};
+            false,true,true,true,shadows::NormalShadows::defaultSimple,excluded,shadows::NormalShadows::defaultRange,true,true,false};
     }
     bool stage_factory_defaults() {
         m_uiDraft=default_graphics_settings(false);
+        m_uiDraft->zones=true;
+        if (m_currentZoneId) apply_preset(*m_uiDraft,m_currentZoneId);
         m_resetAllPending=preview_ui_draft();
         if (!m_resetAllPending) m_uiDraft=current_settings();
         return m_resetAllPending;
@@ -1059,8 +1100,13 @@ private:
         slash[1]='\0';
         if (!::GetTempFileNameA(directory,"vvr",0,temporary)) return false;
         strcpy_s(m_configPath,temporary);
+        const auto desired=current_settings();
+        assign_settings(default_graphics_settings(false));
+        save_global_profile();
+        assign_settings(desired);
         save_shadow_settings();
         save_config();
+        write_config_value("general","reuse_draw_queries","1",m_configPath);
         ::WritePrivateProfileStringA(nullptr,nullptr,nullptr,temporary);
         strcpy_s(m_configPath,original);
         if (m_configWriteFailed || !::MoveFileExA(temporary,original,MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
@@ -1069,6 +1115,7 @@ private:
         }
         m_activeZoneHasProfile=false;
         m_technicalDescriptions=true;
+        m_scenery.reuseDrawQueries=true;
         return true;
     }
 
@@ -1134,65 +1181,67 @@ private:
             return m_technicalDescriptions ? technical : plain;
         };
         bool open = m_windowOpen;
-        if (gui->Begin("VanaView", &open, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+        if (gui->Begin("VanaView###VanaView", &open, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
         {
             if (!m_uiDraft) { m_uiDraft=current_settings(); m_uiSaveFailed=false; }
             auto& d=*m_uiDraft;
             gui->BeginChild("settingsContent", ImVec2(0.0f, -95.0f * scale));
             gui->BeginDisabled(!m_effectsEnabled);
             bool profiles = d.zones;
-            if (gui->Checkbox(wording("Different settings for each area###zoneProfiles", "Use zone profiles###zoneProfiles"), &profiles)) {
+            if (gui->Checkbox(wording("Save settings per area###zoneProfiles", "Use zone profiles###zoneProfiles"), &profiles)) {
                 m_resetAllPending=false;
                 d=profile_draft(profiles);
             }
-            show_help_marker(gui, wording("Turn this on to tune each area separately. Areas you have not customized use your shared settings. Shadows always apply everywhere. Click Apply to save.", kZoneProfilesHelp));
+            show_help_marker(gui, wording("Each area starts with settings chosen for its expansion. Click Apply to save your changes here. Shadow and performance settings apply everywhere.", kZoneProfilesHelp));
             if (d.zones && m_currentZoneId)
-                gui->TextDisabled(wording("Area %u - %s", "Zone %u - %s"), unsigned(m_currentZoneId),
-                    draft_pending() ? "pending changes" : (m_activeZoneHasProfile ? "custom settings" : "using shared settings"));
+                gui->TextDisabled(wording("Area %u - %s - %s", "Zone %u - %s - %s"), unsigned(m_currentZoneId),
+                    zonepresets::for_zone(m_currentZoneId).name,
+                    draft_pending() ? "pending changes" : (m_activeZoneHasProfile ? "custom settings" : "zone defaults"));
             else
-                gui->TextDisabled("Shared settings for all areas");
-            show_help_marker(gui, "Changes preview immediately. Apply saves the profile. Closing the window or changing zone/profile restores saved settings.");
+                gui->TextDisabled(d.zones ? wording("Waiting for your area", "Waiting for zone ID")
+                                          : wording("Shared settings for all areas", "Editing global settings"));
+            show_help_marker(gui, "Profile edits preview as you make them. Click Apply to save. Closing the panel or switching areas discards unsaved profile edits.");
             gui->TextWrapped("%s", d.zones
-                ? "To edit global settings, turn off the checkbox above. Your zone profiles are kept."
-                : "Edit global settings and click Apply. To resume zone profiles, turn them back on and click Apply again.");
+                ? wording("Turn off Save settings per area to edit shared settings.", "Turn off Use zone profiles to edit global settings.")
+                : wording("Click Apply to use shared settings everywhere. Turn area settings back on to use your saved choices.", "Click Apply to use global settings. Enable zone profiles again to use your saved profiles."));
             if (d.zones && m_currentZoneId) {
                 gui->BeginDisabled(!m_activeZoneHasProfile && !draft_pending());
-                if (gui->Button(wording("Use shared settings here###globalZone", "Use global defaults for this zone###globalZone")))
+                if (gui->Button(wording("Restore area defaults###globalZone", "Restore zone defaults###globalZone")))
                     d=profile_draft(true,true);
                 gui->EndDisabled();
-                show_help_marker(gui, "Click Apply to save the shared settings in this area again. Other areas keep their own settings.");
+                show_help_marker(gui, wording("Start this area over with its expansion settings and your shared preferences. Click Apply to save.",
+                    "Restore the expansion preset over global settings. Apply clears this zone's custom overrides."));
             } else if (!d.zones) {
                 gui->BeginDisabled(m_resetAllPending);
-                if (gui->Button("Reset global settings"))
+                if (gui->Button(wording("Reset shared settings###resetGlobal", "Reset global settings###resetGlobal")))
                     d=default_graphics_settings(d.excluded);
                 gui->EndDisabled();
-                show_help_marker(gui, "Preview factory defaults for global graphics settings, including shadows. Click Apply to save. Saved zone profiles and terrain exclusions are kept.");
+                show_help_marker(gui, wording("Preview the original shared graphics and shadow settings. Click Apply to save.",
+                    "Preview factory defaults for global graphics and shadows. Saved zone profiles and exclusions are preserved."));
             }
-            section(wording("See more of the world", "Visibility"));
+            section(wording("Viewing distance and detail", "Visibility"));
             int distance = static_cast<int>(std::lround(draw_distance_to_slider(d.distance)));
-            gui->TextUnformatted(wording("See farther", "Draw distance"));
-            show_help_marker(gui, wording("Adjusts how far you can see the scenery. Keep this at 20 or lower; higher values can cause low FPS.", kDistanceHelp));
+            gui->TextUnformatted(wording("Terrain viewing distance", "Draw distance"));
+            show_help_marker(gui, wording("Raise this to see more distant hills and ground. Lower it if the game slows down in open areas.", kDistanceHelp));
             gui->SetNextItemWidth(-1.0f);
             if (gui->SliderInt("##drawDistance", &distance, 1, kDistanceSliderMax))
             {
-                d.distance = slider_to_draw_distance(distance);
+                d.distance = slider_to_draw_distance(static_cast<float>(distance));
             }
 
-            recommendation(distance > 20 ? "Above 20 is not recommended (low FPS)." : "Recommended: 20 or lower.", distance > 20);
+            if (distance > 20) recommendation("Values above 20 can lower FPS.", true);
             gui->Spacing();
-            int range = static_cast<int>(std::lround(d.range * 4));
-            char rangeLabel[24];
-            std::snprintf(rangeLabel, sizeof(rangeLabel), "%.2fx", double(d.range));
-            gui->TextUnformatted(wording("See scenery farther away", "Object range"));
-            show_help_marker(gui, wording("Extends the range of map objects such as trees, rocks and flowers. Try 1.25x or 1.50x first. This is separate from the overall view distance above.", "Scales map-object distance independently of the overall draw distance. Range: 1x to 4x in 0.25x steps."));
+            gui->TextUnformatted(wording("Scenery object distance", "Object range"));
+            show_help_marker(gui, wording("Raise this to see trees, rocks and other scenery from farther away. Ctrl+click to type an exact value.", "Scales the range of map objects from 1.00x to 4.00x. Ctrl+click to enter a value in steps of 0.01x."));
             gui->SetNextItemWidth(-1.0f);
-            if (gui->SliderInt("##objectRange", &range, 4, 16, rangeLabel, ImGuiSliderFlags_NoInput))
-                d.range=range * 0.25f;
-            recommendation(d.range > 1.5f ? "Above 1.50x is not recommended (low FPS)." : "Recommended: 1.50x or lower.", d.range > 1.5f);
+            float objectRange = d.range;
+            if (gui->SliderFloat("##objectRange", &objectRange, 1.0f, kMaxPropRange, "%.2fx"))
+                d.range = std::round(clamp_float(std::isfinite(objectRange) ? objectRange : d.range, 1.0f, kMaxPropRange) * 100.0f) / 100.0f;
+
 
             gui->Spacing();
             gui->Text(wording("Scenery detail", "Map LoD"));
-            show_help_marker(gui, wording("Keep detail uses the most detailed scenery models available, reducing shape changes as you approach. It does not stop every object from appearing suddenly. Game default lets the game switch detail with distance.", kLodModeHelp));
+            show_help_marker(gui, wording("Game default lets scenery change shape as you approach. Keep detail shows the most detailed version available.", kLodModeHelp));
 
             int lodMode = static_cast<int>(d.lod);
             bool lodChanged = false;
@@ -1206,7 +1255,7 @@ private:
 
             gui->Spacing();
             gui->Text("Fog");
-            show_help_marker(gui, wording("Weather fog keeps the usual mist for the current weather, even with a longer view. Extend with view moves the fog farther out as you increase view distance. It does not turn fog off.", kFogModeHelp));
+            show_help_marker(gui, wording("Weather fog keeps the usual mist. Extend with view moves the mist farther away as you raise Terrain viewing distance.", kFogModeHelp));
 
             if (gui->RadioButton(wording("Weather fog###fogGame", "Game###fogGame"), d.fog == FogMode::Game)) {
                 d.fog=FogMode::Game;
@@ -1216,34 +1265,61 @@ private:
                 d.fog=FogMode::DistanceLinked;
             }
 
-            section(wording("Steadier scenery", "Terrain"));
+            section(wording("Extra scenery", "Terrain"));
             const bool editingZone = d.zones && m_currentZoneId;
             bool extensionEnabled = d.terrain && !(editingZone && d.excluded);
-            if (gui->Checkbox("Enable extension###terrain", &extensionEnabled)) {
+            if (gui->Checkbox(wording("Extend terrain visibility###terrain", "Enable terrain extension###terrain"), &extensionEnabled)) {
                 d.terrain = extensionEnabled;
                 if (editingZone && extensionEnabled)
                     d.excluded = false;
             }
-            show_help_marker(gui, editingZone
-                ? "Keeps distant terrain visible in this zone on supported maps. Click Apply to save."
-                : "Keeps distant terrain visible on supported maps. Zones with custom terrain settings keep their settings.");
+            show_help_marker(gui, wording("Allows extra scenery on maps that support it. Turn this on to use the options below.",
+                "Enables supplemental terrain processing on supported maps. Turn on Supplemental fill to draw extra placements."));
+            gui->Indent();
+            gui->BeginDisabled(!d.terrain || (editingZone && d.excluded));
+            gui->Checkbox(wording("Show extra scenery###fill", "Supplemental fill###fill"), &d.fill);
+            show_help_marker(gui, wording("Draws extra map scenery that the game would otherwise skip. Requires Extend terrain visibility.",
+                "Adds eligible placements missing from the native scenery list. Requires terrain extension."));
+            gui->Indent();
+            gui->BeginDisabled(!d.fill);
+            gui->Checkbox(wording("Skip small scenery details###sizeFilter", "Supplemental fill size filter###sizeFilter"), &d.filter);
+            show_help_marker(gui, wording("Skips extra objects that are small or look small from here. Turn this off to keep more grass and leaves. Requires Show extra scenery.",
+                "Filters supplemental placements by size and distance. Disabling the filter can restore small foliage. Requires supplemental fill."));
+            gui->Checkbox(wording("Show extra scenery copies###farCopies", "Include far copies###farCopies"), &d.farCopies);
+            show_help_marker(gui, wording("Draws more copies of scenery when Show extra scenery is on. Try this if branches or nearby leaves are missing. Dense scenes may run slower.",
+                "Includes placements the map marks as far copies during supplemental fill. Toggling this can also affect nearby foliage."));
+            gui->EndDisabled();
+            gui->Unindent();
+            gui->EndDisabled();
+            if (d.excluded) gui->TextDisabled(wording("Extra scenery is turned off for this area.", "Terrain extension is excluded in this zone."));
+            else if (m_currentZoneId && d.terrain && d.fill && !terrainfill::observedPass)
+                gui->TextDisabled(wording("Waiting for supported scenery.", "No eligible terrain pass detected yet."));
+            gui->Unindent();
+
+            section(wording("Texture shimmer", "Texture filtering"));
             gui->Checkbox(wording("Reduce ground shimmer###ground", "Ground mipmaps###ground"), &d.ground);
-            show_help_marker(gui, wording("Helps ground and other solid scenery look steadier while the camera moves. Keep it on if distant textures flicker.", "Generates mipmaps for supported terrain and opaque scenery textures."));
+            show_help_marker(gui, wording("Smooths ground textures that flicker or shimmer as the camera moves.", "Generates mipmaps for supported terrain and opaque scenery textures."));
             gui->Checkbox(wording("Reduce shimmer on grass and leaves###foliage", "Foliage mipmaps###foliage"), &d.foliage);
-            show_help_marker(gui, wording("Helps grass, leaves and flowers look steadier while the camera moves. Keep it on to reduce flicker.", "Reduces shimmer on grass, leaves and flowers."));
+            show_help_marker(gui, wording("Smooths flickering edges on grass, leaves and flowers as the camera moves.", "Generates mipmaps for supported cutout textures such as grass and leaves."));
 
             section(wording("Shadows (everywhere)", "Shadows (all zones)"));
             bool shadowsChanged=gui->Checkbox(wording("Add simple character shadows###simpleShadows", "Simple actor shadows in Normal###simpleShadows"), &d.simple);
-            show_help_marker(gui,wording("Adds simple ground shadows, including under your own character. Requires Shadows set to Normal in the game. High keeps detailed shadows; Off stays off.", "Uses simple actor shadows in the game's Normal mode. High and Off follow the game."));
+            show_help_marker(gui,wording("Adds a simple shadow beneath characters, including yours, when the game's Shadows setting is Normal.", "Enables simple actor shadows when the in-game Shadows setting is Normal."));
             gui->Text(wording("Shadows on distant slopes", "Terrain shadow range"));
-            show_help_marker(gui,wording("In the game's Normal shadow mode, Follow terrain keeps ground shadows following slopes farther away. Game default uses the original limited range. This does not create detailed character silhouettes.", "Native follows the terrain up to 20 units. Full follows it at all visible distances in Normal mode."));
+            show_help_marker(gui,wording("In Normal shadow mode, Follow terrain lets shadows follow distant slopes. Game default uses the usual shorter range.", "In Normal shadow mode, Native follows terrain up to 20 units away. Full extends this to visible terrain."));
             int shadowRange=static_cast<int>(d.shadowRange);
             shadowsChanged=gui->RadioButton(wording("Game default###shadowNative", "Native###shadowNative"),&shadowRange,static_cast<int>(shadows::TerrainRange::Native)) || shadowsChanged;
             gui->SameLine();
             shadowsChanged=gui->RadioButton(wording("Follow terrain###shadowFull", "Full###shadowFull"),&shadowRange,static_cast<int>(shadows::TerrainRange::Full)) || shadowsChanged;
-            if (shadowsChanged) {
-                d.shadowRange=static_cast<shadows::TerrainRange>(shadowRange);
+            if (shadowsChanged) d.shadowRange=static_cast<shadows::TerrainRange>(shadowRange);
+
+            section(wording("Performance (all areas)", "Renderer (all zones)"));
+            if (gui->Checkbox(wording("Avoid repeated graphics checks###reuseQueries", "Reuse draw queries###reuseQueries"), &m_scenery.reuseDrawQueries)) {
+                if (!write_config_value("general","reuse_draw_queries",m_scenery.reuseDrawQueries?"1":"0",m_configPath))
+                    chat("Could not save the draw query preference.");
             }
+            show_help_marker(gui, wording("Lets the game reuse information it just checked while drawing. Keep the camera still and toggle this to compare FPS. Saves immediately for every area.",
+                "Reuses shader and texture queries within a draw. Changes take effect immediately and save globally."));
             gui->EndDisabled();
             if (!preview_ui_draft()) {
                 chat("Could not preview these settings.");
@@ -1253,34 +1329,33 @@ private:
             gui->Separator();
             const auto compareNow=GetTickCount64();
             const unsigned waitSeconds=comparison_wait_seconds(compareNow);
-            const bool loadingMipmaps=comparison_mipmaps_pending();
-            char compareLabel[64]{};
-            if (waitSeconds) std::snprintf(compareLabel,sizeof(compareLabel),"Wait %us###compareEffects",waitSeconds);
-            else std::snprintf(compareLabel,sizeof(compareLabel),"%s###compareEffects",loadingMipmaps ? "Loading mipmaps..." : (m_effectsEnabled ? "Disable effects" : "Enable effects"));
-            gui->BeginDisabled(waitSeconds || loadingMipmaps);
+            const char* compareLabel=m_effectsEnabled ? "Disable effects###compareEffects" : "Enable effects###compareEffects";
+            gui->BeginDisabled(waitSeconds != 0);
             if (gui->Button(compareLabel, ImVec2(180.0f * scale,0.0f)))
                 toggle_effects_from_ui(compareNow);
             gui->EndDisabled();
             gui->SameLine();
             gui->TextDisabled(m_effectsEnabled ? "VanaView: ON" : "VanaView: OFF");
-            show_help_marker(gui,"Compare with VanaView effects disabled. Your profile and unsaved settings are kept. Other plugins and graphics wrappers are unaffected. Wait at least 3 seconds between clicks. When effects are on, the button also waits for queued mipmaps. Keep the camera still to compare. This comparison choice is not saved.");
+            show_help_marker(gui, wording("Keep the camera still and switch effects off and on to compare the view. Your settings are kept. Wait three seconds between clicks. If textures are still loading, try again in a moment.",
+                "Temporarily toggles VanaView effects. Clicks are limited to one toggle every three seconds. A chat message explains when pending mipmaps delay a comparison. Profiles and draft edits are preserved."));
             gui->PushFont(nullptr, bodyFont * 0.90f);
             bool friendly=!m_technicalDescriptions;
             if (gui->Checkbox("Friendly descriptions", &friendly))
                 set_technical_descriptions(!friendly);
-            show_help_marker(gui, "Uses plain language for setting names and explanations. Saved immediately for the next load, separately from graphics settings.");
+            show_help_marker(gui, "Switches labels, tooltips and the quick guide to plain English. This preference saves immediately.");
             const float guideWidth = gui->CalcTextSize("Quick guide").x + 2.0f * gui->GetStyle().FramePadding.x;
             gui->SameLine(gui->GetCursorPosX() + gui->GetContentRegionAvail().x - guideWidth);
             if (gui->Button("Quick guide")) gui->OpenPopup("VanaView quick guide");
             gui->PopFont();
-            recommendation(m_resetAllPending ? "Apply deletes all saved zone profiles." : draft_pending() ? "Unsaved changes - click Apply." : "No pending changes.", draft_pending());
+            recommendation(m_resetAllPending ? wording("Apply resets settings for every area.", "Apply clears all zone profiles and exclusions.") : draft_pending() ? "Click Apply to save changes." : "No pending changes.", draft_pending());
             const auto& style = gui->GetStyle();
             const auto buttonWidth = [&](const char* label) {
                 return gui->CalcTextSize(label).x + 2.0f * style.FramePadding.x;
             };
             const float available = gui->GetContentRegionAvail().x;
             const float left = gui->GetCursorPosX();
-            const float secondaryWidth = std::max(buttonWidth("Diagnostic report"), buttonWidth("Reset all settings"));
+            const char* reportLabel = wording("Save report", "Diagnostic report");
+            const float secondaryWidth = std::max({buttonWidth(reportLabel), buttonWidth("Report saved"), buttonWidth("Reset all settings")});
             const float minimumSaveWidth = std::max(90.0f * scale, buttonWidth("Apply"));
             const bool singleRow = 2.0f * secondaryWidth + 2.0f * style.ItemSpacing.x + minimumSaveWidth <= available;
             const float saveWidth = singleRow ? available - 2.0f * secondaryWidth - 2.0f * style.ItemSpacing.x : minimumSaveWidth;
@@ -1290,8 +1365,10 @@ private:
             const float reportWidth = secondaryWidth;
             gui->BeginDisabled(reportSaved);
             const bool saveReport = gui->Button(reportSaved ? "Report saved###diagnosticReport" :
-                "Diagnostic report###diagnosticReport", ImVec2(reportWidth, 0.0f));
+                wording("Save report###diagnosticReport", "Diagnostic report###diagnosticReport"), ImVec2(reportWidth, 0.0f));
             gui->EndDisabled();
+            show_item_help(gui, wording("Saves your current settings and recent frame times to a text file. The chat shows where to find it.",
+                "Writes settings, rendering statistics and recent frame intervals to logs/VanaView."));
             if (saveReport) {
                 try {
                     const auto install = m_core->GetInstallPath();
@@ -1328,17 +1405,18 @@ private:
             gui->SetNextWindowSizeConstraints(ImVec2(440.0f * scale, 0.0f),
                 ImVec2(440.0f * scale, gui->GetIO().DisplaySize.y - 40.0f * scale));
             if (gui->BeginPopupModal("VanaView quick guide", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-                gui->TextWrapped("Change one option and move the camera to compare immediately. Click Apply to save the profile. Closing without saving restores the saved settings.");
-                section("See farther");
-                gui->TextWrapped("%s: overall scenery distance. Recommended: 20 or lower.\n\n%s: trees, rocks and flowers. Try 1.25x or 1.50x.",
-                    wording("See farther", "Draw distance"), wording("See scenery farther away", "Object range"));
-                section("Steadier scenery");
-                gui->TextWrapped("Changing shapes as you approach? Choose %s.\n\nFlickering textures? Enable these two options:\n- %s\n- %s",
-                    wording("Keep detail", "Full under Map LoD"), wording("Reduce ground shimmer", "Ground mipmaps"),
-                    wording("Reduce shimmer on grass and leaves", "Foliage mipmaps"));
-                section("Weather and performance");
-                gui->TextWrapped("Keep %s for the usual atmosphere.\n\nLow FPS? Lower the two distance sliders.",
-                    wording("Weather fog", "Game under Fog"));
+                section(wording("Save your changes", "Profiles"));
+                gui->TextWrapped("%s", wording("Each area starts with settings for its expansion. Changes preview as you edit. Click Apply to keep them, or close the panel to cancel.",
+                    "Zone profiles combine expansion presets with global preferences. Apply saves the current profile. Closing the panel discards unsaved profile edits."));
+                section(wording("Adjust the view", "Visibility"));
+                gui->TextWrapped("%s", wording("Raise Terrain viewing distance for distant hills. Raise Scenery object distance for trees and rocks. If the game slows down, lower one at a time.",
+                    "Draw distance sets terrain range. Object range scales map-object visibility. Adjust one at a time to compare frame rate."));
+                section(wording("Missing leaves or branches?", "Supplemental scenery"));
+                gui->TextWrapped("%s", wording("On supported maps, turn on Extend terrain visibility and Show extra scenery. Try turning off Skip small scenery details or turning on Show extra scenery copies.",
+                    "Enable terrain extension and Supplemental fill on supported maps. To check missing foliage, disable Supplemental fill size filter or enable Include far copies."));
+                section(wording("Compare the scene", "Compare effects"));
+                gui->TextWrapped("%s", wording("Keep the camera still and click Disable effects, then Enable effects. Use Keep detail if objects change shape as you approach, or Weather fog for the usual mist. For flickering textures, try the options under Texture shimmer.",
+                    "Use Disable effects and Enable effects at a fixed camera position. Select Full under Map LoD for high-detail models, or Game under Fog for the normal weather range. Ground and foliage mipmaps control shimmer independently."));
                 gui->Spacing();
                 if (gui->Button("Close", ImVec2(80.0f * scale, 0.0f)) || gui->IsKeyPressed(ImGuiKey_Escape, false))
                     gui->CloseCurrentPopup();
@@ -1346,13 +1424,13 @@ private:
             }
 
             if (gui->BeginPopupModal(resetDialog, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-                gui->TextUnformatted("Restore global settings and descriptions to their defaults?");
-                gui->TextUnformatted("Apply will delete every saved zone profile and terrain exclusion.");
+                gui->TextWrapped("Preview the factory defaults for every area? Click Apply in the main panel to save the reset.");
+                gui->TextWrapped("Applying the reset clears saved zone profiles and terrain exclusions. It also restores technical descriptions.");
                 gui->Spacing();
                 const bool cancel = gui->Button("Cancel") || gui->IsKeyPressed(ImGuiKey_Escape, false);
                 gui->SetItemDefaultFocus();
                 gui->SameLine();
-                if (gui->Button("Reset all settings") && !cancel) {
+                if (gui->Button("Preview reset") && !cancel) {
                     if (!stage_factory_defaults()) chat("Could not preview factory defaults.");
                     gui->CloseCurrentPopup();
                 } else if (cancel) {
@@ -1372,6 +1450,7 @@ private:
     }
 
     using FrameClock = std::chrono::steady_clock;
+    bool m_fillEnabled = true;
     struct FrameSample { double ms; uint16_t zone; };
     std::array<FrameSample, 900> m_recentFrames{};
     size_t m_frameNext = 0, m_frameCount = 0;
@@ -1491,16 +1570,19 @@ private:
         m_technicalDescriptions=::GetPrivateProfileIntA("interface","technical_descriptions",1,m_configPath)!=0;
         m_shadows.simple=::GetPrivateProfileIntA("shadows","simple",shadows::NormalShadows::defaultSimple,m_configPath)!=0;
         m_shadows.requested=::GetPrivateProfileIntA("shadows","full_range",1,m_configPath) ? shadows::TerrainRange::Full : shadows::TerrainRange::Native;
+        m_scenery.reuseDrawQueries=::GetPrivateProfileIntA("general","reuse_draw_queries",1,m_configPath)!=0;
         const int configVersion = ::GetPrivateProfileIntA("general", "version", 0, m_configPath);
         if (configVersion < 1)
         {
             reset_config_to_defaults();
             cleanup_old_config_sections();
-            save_config();
+            save_global_profile();
+            if (m_currentZoneId) m_activeZoneHasProfile=load_zone_profile(m_currentZoneId);
+            save_config(false);
             return;
         }
 
-        m_useZoneProfiles = ::GetPrivateProfileIntA("general", "use_zone_profiles", 0, m_configPath) != 0;
+        m_useZoneProfiles = configVersion < 10 || ::GetPrivateProfileIntA("general", "use_zone_profiles", 1, m_configPath) != 0;
         load_global_profile(configVersion);
         m_activeZoneHasProfile = m_useZoneProfiles && m_currentZoneId != 0 && load_zone_profile(m_currentZoneId);
         save_config(false);
@@ -1508,12 +1590,15 @@ private:
 
     void load_global_profile(const int configVersion)
     {
-        m_propRange = clamp_float(read_profile_float("props", "range", kDefaultPropRange), 1.0f, 4.0f);
+        m_fillEnabled=::GetPrivateProfileIntA("terrain_groups","supplemental_fill",1,m_configPath)!=0;
+        terrainfill::sizeFilterEnabled=::GetPrivateProfileIntA("terrain_groups","size_filter",1,m_configPath)!=0;
+        terrainfill::includeFarCopies=::GetPrivateProfileIntA("terrain_groups","far_copies",0,m_configPath)!=0;
+        m_propRange = clamp_float(read_profile_float("props", "range", kDefaultPropRange), 1.0f, kMaxPropRange);
         const int legacyMipmaps = ::GetPrivateProfileIntA("mipmaps", "enabled", 1, m_configPath);
         m_scenery.groundEnabled = ::GetPrivateProfileIntA("mipmaps", "ground", legacyMipmaps, m_configPath) != 0;
         m_scenery.foliageEnabled = ::GetPrivateProfileIntA("mipmaps", "foliage", legacyMipmaps, m_configPath) != 0;
         m_terrainGroupsEnabled = ::GetPrivateProfileIntA("terrain_groups", "enabled", 1, m_configPath) != 0;
-        m_drawDistance = clamp_float(read_profile_float("draw", "distance", read_profile_float("draw", "world", default_draw_distance())), 1.0f, slider_to_draw_distance(kDistanceSliderMax));
+        m_drawDistance = clamp_float(read_profile_float("draw", "distance", read_profile_float("draw", "world", default_draw_distance())), 1.0f, slider_to_draw_distance(static_cast<float>(kDistanceSliderMax)));
         if (configVersion < 8)
             m_drawDistance = default_draw_distance();
         m_lodMode = static_cast<LodMode>(::GetPrivateProfileIntA("lod", "mode", static_cast<int>(LodMode::High), m_configPath));
@@ -1529,13 +1614,13 @@ private:
     {
         char version[16]{};
         std::snprintf(version, sizeof(version), "%d", kConfigVersion);
+        if (!write_config_value("general", "use_zone_profiles", m_useZoneProfiles ? "1" : "0", m_configPath)) return;
         write_config_value("general", "version", version, m_configPath);
-        write_config_value("general", "use_zone_profiles", m_useZoneProfiles ? "1" : "0", m_configPath);
         if (m_useZoneProfiles && m_currentZoneId != 0)
         {
             if (createZoneProfile || m_activeZoneHasProfile)
             {
-                if (profile_matches_global()) {
+                if (profile_matches_zone_defaults()) {
                     char section[32]{};
                     zone_section_name(m_currentZoneId, section, sizeof(section));
                     if (write_config_value(section, nullptr, nullptr, m_configPath))
@@ -1545,34 +1630,35 @@ private:
                     return;
                 }
                 save_zone_profile(m_currentZoneId);
-                m_activeZoneHasProfile = true;
+                if (!m_configWriteFailed) m_activeZoneHasProfile = true;
                 return;
             }
+            return;
         }
         save_global_profile();
     }
 
-    bool profile_matches_global()
-    {
-        auto values = std::tie(m_drawDistance, m_propRange, m_lodMode, m_lodRangeScale,
-            m_fogMode, m_terrainGroupsEnabled, m_scenery.groundEnabled, m_scenery.foliageEnabled);
-        const auto saved = std::make_tuple(m_drawDistance, m_propRange, m_lodMode, m_lodRangeScale,
-            m_fogMode, m_terrainGroupsEnabled, m_scenery.groundEnabled, m_scenery.foliageEnabled);
-        load_global_profile(kConfigVersion);
-        // INI floats are stored with three decimals. Compare at that precision.
-        const bool equal = std::lround(std::get<0>(saved)*1000) == std::lround(m_drawDistance*1000) &&
-            std::lround(std::get<1>(saved)*1000) == std::lround(m_propRange*1000) &&
-            std::get<2>(saved) == m_lodMode &&
-            std::lround(std::get<3>(saved)*1000) == std::lround(m_lodRangeScale*1000) &&
-            std::get<4>(saved) == m_fogMode && std::get<5>(saved) == m_terrainGroupsEnabled &&
-            std::get<6>(saved) == m_scenery.groundEnabled && std::get<7>(saved) == m_scenery.foliageEnabled;
-        values = saved;
-        return equal;
+    static bool same_ini_float(float a,float b) {
+        return std::lround(a*1000) == std::lround(b*1000);
+    }
+
+    bool profile_matches_zone_defaults() {
+        auto defaults=profile_draft(true,true);
+        const auto actual=current_settings();
+        if (!same_ini_float(defaults.distance,actual.distance) || !same_ini_float(defaults.range,actual.range) ||
+            !same_ini_float(defaults.lodRange,actual.lodRange)) return false;
+        defaults.distance=actual.distance;
+        defaults.range=actual.range;
+        defaults.lodRange=actual.lodRange;
+        return defaults==actual;
     }
 
     void save_global_profile()
     {
         write_profile_float("props", "range", m_propRange);
+        write_config_value("terrain_groups","supplemental_fill",m_fillEnabled?"1":"0",m_configPath);
+        write_config_value("terrain_groups","size_filter",terrainfill::sizeFilterEnabled?"1":"0",m_configPath);
+        write_config_value("terrain_groups","far_copies",terrainfill::includeFarCopies?"1":"0",m_configPath);
         write_config_value("mipmaps", "ground", m_scenery.groundEnabled ? "1" : "0", m_configPath);
         write_config_value("mipmaps", "foliage", m_scenery.foliageEnabled ? "1" : "0", m_configPath);
         write_config_value("terrain_groups", "enabled", m_terrainGroupsEnabled ? "1" : "0", m_configPath);
@@ -1604,20 +1690,31 @@ private:
     {
         char section[32]{};
         zone_section_name(zoneId, section, sizeof(section));
+        auto baseline=current_settings();
+        apply_preset(baseline,zoneId);
+        assign_settings(baseline);
         if (!profile_section_exists(section))
             return false;
 
-        m_propRange = clamp_float(read_profile_float(section, "object_range", m_propRange), 1.0f, 4.0f);
+        m_fillEnabled=::GetPrivateProfileIntA(section,"supplemental_fill",m_fillEnabled,m_configPath)!=0;
+        terrainfill::sizeFilterEnabled=::GetPrivateProfileIntA(section,"size_filter",terrainfill::sizeFilterEnabled,m_configPath)!=0;
+        terrainfill::includeFarCopies=::GetPrivateProfileIntA(section,"far_copies",terrainfill::includeFarCopies,m_configPath)!=0;
+        m_propRange = clamp_float(read_profile_float(section, "object_range", m_propRange), 1.0f, kMaxPropRange);
         m_terrainGroupsEnabled = ::GetPrivateProfileIntA(section, "terrain_extension", m_terrainGroupsEnabled, m_configPath) != 0;
         m_scenery.groundEnabled = ::GetPrivateProfileIntA(section, "ground_mipmaps", m_scenery.groundEnabled, m_configPath) != 0;
         m_scenery.foliageEnabled = ::GetPrivateProfileIntA(section, "foliage_mipmaps", m_scenery.foliageEnabled, m_configPath) != 0;
-        m_drawDistance = clamp_float(read_profile_float(section, "distance", m_drawDistance), 1.0f, slider_to_draw_distance(kDistanceSliderMax));
+        m_drawDistance = clamp_float(read_profile_float(section, "distance", m_drawDistance), 1.0f, slider_to_draw_distance(static_cast<float>(kDistanceSliderMax)));
         m_lodMode = static_cast<LodMode>(::GetPrivateProfileIntA(section, "lod_mode", static_cast<int>(m_lodMode), m_configPath));
         m_lodRangeScale = clamp_float(read_profile_float(section, "lod_range", m_lodRangeScale), kLodRangeMin, kLodRangeMax);
         const int rawFogMode = ::GetPrivateProfileIntA(section, "fog_mode", static_cast<int>(m_fogMode), m_configPath);
         m_fogMode = parse_fog_mode(rawFogMode);
         if (m_lodMode != LodMode::High)
             m_lodMode = LodMode::Off;
+        if (!::GetPrivateProfileIntA(section,"preset_version",0,m_configPath)) {
+            auto migrated=current_settings();
+            apply_preset(migrated,zoneId);
+            assign_settings(migrated);
+        }
         return true;
     }
 
@@ -1625,18 +1722,34 @@ private:
     {
         char section[32]{};
         zone_section_name(zoneId, section, sizeof(section));
-        write_profile_float(section, "object_range", m_propRange);
-        write_config_value(section, "terrain_extension", m_terrainGroupsEnabled ? "1" : "0", m_configPath);
-        write_config_value(section, "ground_mipmaps", m_scenery.groundEnabled ? "1" : "0", m_configPath);
-        write_config_value(section, "foliage_mipmaps", m_scenery.foliageEnabled ? "1" : "0", m_configPath);
-        write_profile_float(section, "distance", m_drawDistance);
-        char lodMode[16]{};
-        std::snprintf(lodMode, sizeof(lodMode), "%d", static_cast<int>(m_lodMode));
-        write_config_value(section, "lod_mode", lodMode, m_configPath);
-        write_profile_float(section, "lod_range", m_lodRangeScale);
-        char fogMode[16]{};
-        std::snprintf(fogMode, sizeof(fogMode), "%d", static_cast<int>(m_fogMode));
-        write_config_value(section, "fog_mode", fogMode, m_configPath);
+        const auto defaults=profile_draft(true,true);
+        // Replace all overrides and their migration marker together.
+        std::string entries;
+        auto append=[&](const char* key,const char* value) {
+            entries.append(key).append("=").append(value).push_back('\0');
+        };
+        auto number=[&](const char* key,float value,float baseline) {
+            if (same_ini_float(value,baseline)) return;
+            char text[32]{};
+            std::snprintf(text,sizeof(text),"%.3f",double(value));
+            append(key,text);
+        };
+        auto integer=[&](const char* key,int value,int baseline) {
+            if (value != baseline) append(key,std::to_string(value).c_str());
+        };
+        number("object_range",m_propRange,defaults.range);
+        number("distance",m_drawDistance,defaults.distance);
+        number("lod_range",m_lodRangeScale,defaults.lodRange);
+        integer("terrain_extension",m_terrainGroupsEnabled,defaults.terrain);
+        integer("ground_mipmaps",m_scenery.groundEnabled,defaults.ground);
+        integer("foliage_mipmaps",m_scenery.foliageEnabled,defaults.foliage);
+        integer("lod_mode",int(m_lodMode),int(defaults.lod));
+        integer("fog_mode",int(m_fogMode),int(defaults.fog));
+        integer("supplemental_fill",m_fillEnabled,defaults.fill);
+        integer("size_filter",terrainfill::sizeFilterEnabled,defaults.filter);
+        integer("far_copies",terrainfill::includeFarCopies,defaults.farCopies);
+        append("preset_version","1");
+        if (!::WritePrivateProfileSectionA(section,entries.c_str(),m_configPath)) m_configWriteFailed=true;
     }
 
     void reset_config_to_defaults()
@@ -1645,7 +1758,8 @@ private:
         m_terrainGroupsEnabled = true;
         m_scenery.groundEnabled = true;
         m_scenery.foliageEnabled = true;
-        m_useZoneProfiles = false;
+        m_useZoneProfiles = true;
+        m_fillEnabled=true; terrainfill::sizeFilterEnabled=true; terrainfill::includeFarCopies=false;
         m_activeZoneHasProfile = false;
         m_drawDistance = default_draw_distance();
         m_lodMode = LodMode::High;
@@ -1665,10 +1779,9 @@ private:
     float read_profile_float(const char* section, const char* key, const float fallback)
     {
         char text[64]{};
-        char def[64]{};
-        std::snprintf(def, sizeof(def), "%.3f", static_cast<double>(fallback));
-        ::GetPrivateProfileStringA(section, key, def, text, sizeof(text), m_configPath);
-        return std::strtof(text, nullptr);
+        if (!::GetPrivateProfileStringA(section,key,"",text,sizeof(text),m_configPath)) return fallback;
+        const float parsed = std::strtof(text, nullptr);
+        return std::isfinite(parsed) ? parsed : fallback;
     }
 
     void write_profile_float(const char* section, const char* key, const float value)
@@ -1776,6 +1889,35 @@ private:
         return true;
     }
 
+    void install_placement_cap()
+    {
+        if (m_placementCap.patched) return;
+        // Relative call immediately before the per-placement range store.
+        static constexpr uint8_t callLead[] = {0xdd,0xd8,0xe8};
+        static constexpr uint8_t capCode[] = {
+            0xd9,0x86,0x24,0x94,0x03,0x00, 0x74,0x1f, 0xd9,0x86,0x28,0x94,0x03,0x00,
+            0xd8,0x8d,0xd0,0x00,0x00,0x00, 0xd9,0x54,0x24,0x24, 0xd8,0xd9,0xdf,0xe0,
+            0xf6,0xc4,0x05,0x7a,0x06,0xdd,0xd8,0xd9,0x44,0x24,0x24,0xd9,0xc9,0xde,0xd9
+        };
+        constexpr TerrainSignature signatures[] = {
+            {0x17bf51, callLead, sizeof(callLead)},
+            {0x17bf45, TerrainRangeSetup, sizeof(TerrainRangeSetup)},
+            {0x17bf75, TerrainFarArguments, sizeof(TerrainFarArguments)},
+            {0x183df2, capCode, sizeof(capCode)}
+        };
+        const auto cap = terrain_site(m_ffxiMainBase, m_ffxiMainSize, 0x183df2, signatures);
+        if (!cap) return;
+        const auto callerReturn = cap - (0x183df2 - TerrainRangeStoreRva);
+        int32_t rel{};
+        if (!safe_read(callerReturn - 4, rel) ||
+            callerReturn + rel != FogDistanceScale::worldReturn - 6 - 0x61) return;
+        // This store may already carry the regular Object range patch.
+        if (!m_terrainRangePatch.patched && !bytes_match(callerReturn, TerrainRangeStore, sizeof(TerrainRangeStore))) return;
+        FogDistanceScale::placementReturn = callerReturn;
+        g_placementCapReturn = cap + 6;
+        write_jump_patch(m_placementCap, cap, reinterpret_cast<void*>(&vanaview_placement_cap), 6);
+    }
+
     void restore_default_runtime()
     {
         m_shadows.simple=shadows::NormalShadows::defaultSimple;
@@ -1783,12 +1925,13 @@ private:
         m_shadowUpdate=true;
         save_shadow_settings();
         reset_config_to_defaults();
-        apply_draw_distances();
-        apply_lod_mode();
-        apply_active_fog_mode();
         queue_mip_settings(true, true);
-        set_terrain_groups_enabled(true);
-        save_prop_range(kDefaultPropRange);
+        if (m_currentZoneId) {
+            auto d=current_settings();
+            apply_preset(d,m_currentZoneId);
+            assign_settings(d);
+        }
+        apply_loaded_profile();
     }
 
     uint16_t get_current_zone() const
@@ -1827,8 +1970,9 @@ private:
         return true;
     }
 
-    void apply_loaded_profile()
+    void apply_loaded_profile(bool refreshMipmaps=true)
     {
+        if (refreshMipmaps) m_mipStartupPending=true;
         set_prop_range(m_propRange);
         apply_terrain_profile();
         apply_draw_distances();
@@ -1887,6 +2031,7 @@ private:
             set_prop_range(m_propRange);
             apply_lod_mode();
             apply_terrain_profile();
+            m_mipStartupPending=true;
         }
         schedule_zone_distance();
     }
@@ -1919,7 +2064,7 @@ private:
 
     bool install_terrain_group_hook()
     {
-        if (m_terrainGroupPatch.patched)
+        if (m_fillList.patched)
             return true;
         if (!m_ffxiMainBase || !m_ffxiMainSize)
             refresh_ffximain();
@@ -1932,19 +2077,31 @@ private:
             chat("Terrain extension unavailable for this client.");
             return false;
         }
-        g_terrainGroupReturn = site + TerrainGroupHookLength;
-        if (!write_jump_patch(m_terrainGroupPatch, site, reinterpret_cast<void*>(&vanaview_terrain_group_hook),
-            TerrainGroupHookLength))
-        {
-            chat("Could not install the terrain extension.");
-            return false;
+        // Validate both native exits, the recursive walker and its argument setup
+        // before enabling the second pass on either supported client layout.
+        const uintptr_t layout = site - TerrainGroupSelectRva;
+        static constexpr uint8_t endBytes[] = {0x89,0x5c,0x24,0x20,0xe9,0xf8,0,0,0};
+        static constexpr uint8_t nodeBytes[] = {0x8b,0x53,0x60,0x8b,0x04,0x82,0x80,0x78,0x08,1,0x76,0x6b,0x8a,0x48,0x0f};
+        static constexpr uint8_t callBytes[] = {0x8b,0x54,0x24,0x1c,0x57,0x50,0x52,0x8b,0xcd,0xe8,0xf8,0x04,0,0};
+        if (bytes_match(layout+0x17c37c,endBytes,sizeof(endBytes)) &&
+            bytes_match(layout+0x17c902,nodeBytes,sizeof(nodeBytes)) &&
+            bytes_match(layout+0x17c3aa,callBytes,sizeof(callBytes))) {
+            terrainfill::listEnd = layout + 0x17c47d;
+            terrainfill::nodeContinue = layout + 0x17c90e;
+            terrainfill::nodeNext = layout + 0x17c979;
+            terrainfill::visit = layout + 0x17c8b0;
+            if (write_jump_patch(m_fillNode,layout+0x17c908,reinterpret_cast<void*>(&terrainfill::filter_node),6) &&
+                write_jump_patch(m_fillList,layout+0x17c37c,reinterpret_cast<void*>(&terrainfill::after_list),9))
+                return true;
+            restore_patch(m_fillNode);
         }
-        return true;
+        chat("Selective terrain fill unavailable for this client.");
+        return false;
     }
 
     void publish_terrain_group_policy()
     {
-        const bool enable = m_effectsEnabled && m_terrainGroupsEnabled && !m_terrainGroupZoneExcluded;
+        const bool enable = m_fillEnabled && m_effectsEnabled && m_terrainGroupsEnabled && !m_terrainGroupZoneExcluded;
         const LONG zone = m_terrainGroupZoneId;
         ::InterlockedExchange(&g_terrainGroupPolicy, zone && enable ? zone | 0x10000L : zone);
     }
@@ -1954,6 +2111,7 @@ private:
         if (m_terrainGroupZoneId == zoneId)
             return;
         m_terrainGroupZoneId = zoneId;
+        terrainfill::observedPass = false;
         char key[8]{};
         std::snprintf(key, sizeof(key), "%u", static_cast<unsigned int>(zoneId));
         m_terrainGroupZoneExcluded = zoneId &&
@@ -1967,7 +2125,6 @@ private:
             m_terrainGroupsEnabled = false;
         update_terrain_group_zone(m_currentZoneId);
         publish_terrain_group_policy();
-        m_mipStartupPending = true;
     }
 
     bool set_terrain_groups_enabled(bool enable)
@@ -1983,7 +2140,7 @@ private:
 
     bool set_prop_range(float range)
     {
-        if (!(range >= 1.0f && range <= 4.0f)) range = kDefaultPropRange;
+        range = std::isfinite(range) ? clamp_float(range,1.0f,kMaxPropRange) : kDefaultPropRange;
         if (!m_effectsEnabled) { m_propRange=range; return restore_patch(m_terrainRangePatch); }
         if (range == 1.0f) {
             if (!restore_patch(m_terrainRangePatch)) return false;
@@ -2079,6 +2236,7 @@ private:
     BytesPatchSite m_fogScaleWorld{}, m_fogScaleEntity{};
     std::mutex m_mipMutex;
     MipRequest m_mipRequest;
+    bool m_loadNoticePending = false;
     bool m_mipStartupPending = false;
     IAshitaCore* m_core = nullptr;
     IDirect3DDevice8* m_device = nullptr;
@@ -2094,9 +2252,10 @@ private:
     float m_originalEntityDistance = 0.0f;
     BytesPatchSite m_lodPatchSites[2]{};
     BytesPatchSite m_lodRangePatchSites[4]{};
+    BytesPatchSite m_placementCap{};
     BytesPatchSite m_terrainRangePatch{};
     float m_propRange = kDefaultPropRange;
-    BytesPatchSite m_terrainGroupPatch{};
+    BytesPatchSite m_fillList{}, m_fillNode{};
     bool m_terrainGroupsEnabled = false;
     uint16_t m_terrainGroupZoneId = 0;
     bool m_terrainGroupZoneExcluded = false;
@@ -2105,7 +2264,7 @@ private:
     float m_lodRangeScale = 1.0f;
     FogMode m_fogMode = FogMode::Game;
     bool m_activeZoneHasProfile = false;
-    bool m_useZoneProfiles = false;
+    bool m_useZoneProfiles = true;
     uint16_t m_currentZoneId = 0;
     bool m_windowOpen = false;
     char m_configPath[MAX_PATH]{};
