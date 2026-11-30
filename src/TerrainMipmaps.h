@@ -148,7 +148,7 @@ public:
             m_matches = {};
             m_misses = {};
             m_checksThisFrame = 0;
-            message = "Mipmap experiment enabled.";
+            message = "Mipmaps enabled.";
             return true;
         }
         if (!device || !is_native_draw(device, message)) return false;
@@ -186,7 +186,7 @@ public:
         m_pairs = std::move(pairs);
         m_stats = {};
         m_mode = mode;
-        message = "Mipmap experiment enabled.";
+        message = "Mipmaps enabled.";
         return true;
     }
 
@@ -370,8 +370,7 @@ private:
             GetModuleFileNameW(owner, path, MAX_PATH)) {
             const auto name = std::filesystem::path(path).filename().wstring();
             if (_wcsicmp(name.c_str(), L"d3d8.dll") == 0) return true;
-            message = "Mipmap experiment requires the underlying D3D8 device. Draw module: " +
-                std::filesystem::path(path).filename().string();
+            message = "Mipmaps require a supported Direct3D 8 device.";
             return false;
         }
         message = "Could not identify the D3D8 draw module.";

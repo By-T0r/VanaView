@@ -8,7 +8,7 @@ static unsigned char claimed[capacity];
 static uintptr_t base, renderer, visit, listEnd, nodeNext, nodeContinue;
 static unsigned count;
 static bool observedPass{};
-static bool sizeFilterEnabled = true;
+static bool includeSmallScenery = false;
 static bool includeFarCopies{};
 
 bool large_enough(const float* corners, const float* eye)
@@ -28,7 +28,7 @@ bool large_enough(const float* corners, const float* eye)
         nearSquared += gap * gap;
     }
     return std::isfinite(sizeSquared) && std::isfinite(nearSquared) &&
-        (!sizeFilterEnabled || (sizeSquared >= 625.f && sizeSquared >= 0.0004f * nearSquared));
+        (includeSmallScenery || (sizeSquared >= 625.f && sizeSquared >= 0.0004f * nearSquared));
 }
 
 unsigned index_of(uintptr_t chunk)

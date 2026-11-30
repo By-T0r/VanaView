@@ -21,7 +21,7 @@ struct MipCommandTest {
             plugin->load_active_profile();
             const auto actual=plugin->current_settings();
             CHECK(actual.range==defaults.range && actual.distance==defaults.distance);
-            CHECK(actual.fill==defaults.fill && actual.filter==defaults.filter && actual.farCopies==defaults.farCopies);
+            CHECK(actual.fill==defaults.fill && actual.smallScenery==defaults.smallScenery && actual.farCopies==defaults.farCopies);
             CHECK(actual.ground==(GetPrivateProfileIntA(name,"ground_mipmaps",defaults.ground,path)!=0));
             CHECK(actual.foliage==(GetPrivateProfileIntA(name,"foliage_mipmaps",defaults.foliage,path)!=0));
             CHECK(actual.fog==plugin->parse_fog_mode(GetPrivateProfileIntA(name,"fog_mode",int(defaults.fog),path)));
@@ -29,7 +29,7 @@ struct MipCommandTest {
             plugin->load_active_profile();
             const auto reloaded=plugin->current_settings();
             CHECK(actual.range==reloaded.range && actual.distance==reloaded.distance);
-            CHECK(actual.fill==reloaded.fill && actual.filter==reloaded.filter && actual.farCopies==reloaded.farCopies);
+            CHECK(actual.fill==reloaded.fill && actual.smallScenery==reloaded.smallScenery && actual.farCopies==reloaded.farCopies);
             CHECK(actual.ground==reloaded.ground && actual.foliage==reloaded.foliage && actual.fog==reloaded.fog);
             ++tested;
         }
@@ -37,6 +37,93 @@ struct MipCommandTest {
         std::printf("PASS: migrated and reloaded %d legacy zone sections on a temporary copy.\n",tested);
     }
 
+    static void horizon_profile(const char* fixture) {
+        std::ifstream file(fixture,std::ios::binary);
+        std::vector<uint8_t> sample(std::istreambuf_iterator<char>{file},{});
+        CHECK(sample.size() >= shadows::phoenix.fullRange + sizeof(DWORD));
+        constexpr DWORD size=0xbdf000;
+        auto* image=static_cast<uint8_t*>(VirtualAlloc(nullptr,size,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE));
+        CHECK(image);
+        // Supply mapped PE section metadata; the routines below move independently.
+        std::memcpy(image,sample.data(),0x400);
+        std::memcpy(image+0x182522,sample.data()+0x183df2,64);
+        auto plugin=std::make_unique<VanaView>();
+        plugin->m_horizon=true;
+        plugin->m_ffxiMainBase=reinterpret_cast<uintptr_t>(image);
+        plugin->m_ffxiMainSize=size;
+        constexpr DWORD terrainStart = 0x17c2a8, shift = 0x18d0, span = 0x700;
+        auto* terrain = image + terrainStart - shift;
+        std::memcpy(terrain,sample.data()+terrainStart,span);
+        constexpr DWORD scaler = 0x187a3c;
+        std::memcpy(image+scaler-0x200,sample.data()+0x18930c-0x200,0x213);
+        auto* world = reinterpret_cast<float*>(image+0x456ab8);
+        auto* entity = reinterpret_cast<float*>(image+0x456aa8);
+        *world=1.0f;
+        *entity=2.0f;
+        std::memcpy(image+scaler+7,&world,4);
+        std::memcpy(image+scaler+15,&entity,4);
+        std::memcpy(image+0x17a675,sample.data()+0x17bf45,0x78);
+        constexpr DWORD caller=0x17a688;
+        const int32_t relative=scaler-0x5c-caller;
+        std::memcpy(image+caller-4,&relative,4);
+        std::memcpy(image+0x17b299,sample.data()+0x17cb69,0x60);
+        std::memcpy(image+0x17c70e,sample.data()+0x17dfde,0x60);
+        constexpr DWORD actor=0xcbeb9-0x179;
+        std::memcpy(image+actor,sample.data()+0xcc000,0x18d);
+        auto operand=[&](DWORD at,DWORD rva) {
+            DWORD address=reinterpret_cast<DWORD>(image)+rva;
+            std::memcpy(image+at,&address,4);
+        };
+        operand(actor+2,shadows::phoenix.setting);
+        for(auto at:{actor+0xb,actor+0x126}) operand(at,shadows::phoenix.distance);
+        for(auto at:{actor+0x120,actor+0x189}) operand(at,shadows::phoenix.mode);
+        constexpr DWORD routine = 0x33c58;
+        std::memcpy(image+routine,sample.data()+0x33e48,0x54);
+        operand(routine+2,shadows::phoenix.distance);
+        operand(routine+8,shadows::phoenix.nativeRange);
+        std::memcpy(image+shadows::phoenix.nativeRange,sample.data()+shadows::phoenix.nativeRange,4);
+        std::memcpy(image+0x343fdc,sample.data()+shadows::phoenix.fullRange,4);
+        for (DWORD next : {0x33u,0x51u}) {
+            const DWORD relative = shadows::read<DWORD>(image+routine+next-4);
+            std::memcpy(image+routine+next+relative,sample.data()+0x33e48+next+relative,24);
+        }
+        CHECK(plugin->resolve_features(image));
+        CHECK(plugin->object_range_site()==reinterpret_cast<uintptr_t>(image)+caller);
+        plugin->m_shadows.simple=true;
+        plugin->m_shadows.requested=shadows::TerrainRange::Full;
+        CHECK(plugin->m_shadows.sync(image));
+        CHECK(shadows::read<DWORD>(image+routine+8)==reinterpret_cast<DWORD>(image+0x343fdc));
+        CHECK(plugin->m_shadows.reset(image));
+        CHECK(shadows::read<DWORD>(image+routine+8)==reinterpret_cast<DWORD>(image+shadows::phoenix.nativeRange));
+
+        // Exercise the same profile application and comparison paths as the settings panel.
+        plugin->m_shadows.requested=shadows::TerrainRange::Native;
+        plugin->m_currentZoneId=102;
+        plugin->m_propRange=2;
+        plugin->m_drawDistance=slider_to_draw_distance(16);
+        plugin->m_fogMode=VanaView::FogMode::Game;
+        plugin->m_terrainGroupsEnabled=true;
+        plugin->m_lodMode=VanaView::LodMode::High;
+        plugin->apply_loaded_profile(false);
+        CHECK(plugin->m_fillList.patched && plugin->m_terrainRangePatch.patched && plugin->m_lodPatchSites[0].patched);
+        CHECK(*world==plugin->m_drawDistance && *entity==*world);
+        CHECK(FogDistanceScale::enabled && FogDistanceScale::placementEnabled);
+        CHECK(plugin->set_effects_enabled(false) && *world==1 && *entity==2);
+        CHECK(!FogDistanceScale::enabled && !FogDistanceScale::placementEnabled);
+        CHECK(plugin->set_effects_enabled(true) && FogDistanceScale::placementEnabled);
+        CHECK(*world==plugin->m_drawDistance && *entity==*world);
+        CHECK(plugin->set_effects_enabled(false));
+        CHECK(restore_patch(plugin->m_fillNode) && restore_patch(plugin->m_fillList));
+        CHECK(restore_patch(plugin->m_fogScaleWorld) && restore_patch(plugin->m_fogScaleEntity));
+        // A second valid cap must be rejected even if every other site is unique.
+        std::memcpy(image+0x2100,image+0x182522,64);
+        CHECK(!plugin->resolve_features(image));
+        std::memset(image+0x2100,0,64);
+        image[caller-4]^=1;
+        CHECK(!plugin->resolve_features(image));
+        CHECK(VirtualFree(image,0,MEM_RELEASE));
+        std::puts("PASS: Horizon profile, independent placement range, shadows, comparison and restoration.");
+    }
     static void presets(const char* path) {
         auto plugin=std::make_unique<VanaView>();
         strcpy_s(plugin->m_configPath,path);
@@ -46,18 +133,32 @@ struct MipCommandTest {
         CHECK(WritePrivateProfileStringA("terrain_groups","supplemental_fill","0",path));
         CHECK(WritePrivateProfileStringA("terrain_groups","size_filter","1",path));
         CHECK(WritePrivateProfileStringA("terrain_groups","far_copies","1",path));
-        struct Expected { uint16_t zone; int distance; float range; bool fill, filter, farCopies; };
-        const Expected cases[]={{102,16,2,true,false,true}, {121,5,2,true,true,true},
-                {123,5,2,true,true,true}, {25,12,3,true,false,true}, {48,1,2,true,false,true},
-                {98,5,2,true,false,false}, {132,17,1.5f,true,false,true},
-                {257,1,3,false,true,true}, {288,1,3,false,true,true}, {600,1,3,false,true,true}};
+        struct Expected { uint16_t zone; int distance; float range; bool fill, smallScenery, farCopies; };
+        const Expected cases[]={{102,16,2,true,true,true}, {121,5,2,true,false,true},
+                {123,5,2,true,false,true}, {25,12,3,true,true,true}, {48,1,2,true,true,true},
+                {98,5,2,true,true,false}, {132,17,1.5f,true,true,true},
+                {257,1,3,false,false,true}, {288,1,3,false,false,true}, {600,1,3,false,false,true}};
         for (const auto& row : cases) {
             plugin->m_currentZoneId=row.zone;
             plugin->load_active_profile();
             const auto d=plugin->current_settings();
             CHECK(std::lround(draw_distance_to_slider(d.distance))==row.distance && d.range==row.range);
-            CHECK(d.fill==row.fill && d.filter==row.filter && d.farCopies==row.farCopies);
+            CHECK(d.fill==row.fill && d.smallScenery==row.smallScenery && d.farCopies==row.farCopies);
         }
+        // A saved global filter and an explicit zone override retain opposite visual choices.
+        CHECK(WritePrivateProfileStringA("terrain_groups","size_filter","0",path));
+        plugin->m_currentZoneId=257;
+        plugin->load_active_profile();
+        CHECK(plugin->current_settings().smallScenery);
+        CHECK(WritePrivateProfileStringA("zone.257","preset_version","1",path));
+        CHECK(WritePrivateProfileStringA("zone.257","size_filter","1",path));
+        CHECK(WritePrivateProfileStringA("zone.257","object_range","1.25",path));
+        plugin->load_active_profile();
+        CHECK(!plugin->current_settings().smallScenery && plugin->m_propRange==1.25f);
+        plugin->save_config();
+        plugin->load_active_profile();
+        CHECK(!plugin->current_settings().smallScenery && plugin->m_propRange==1.25f);
+        CHECK(WritePrivateProfileStringA("terrain_groups","size_filter","1",path));
         // Original maps enable all three options even with the global terrain switches off.
         CHECK(WritePrivateProfileStringA("terrain_groups","enabled","0",path));
         CHECK(WritePrivateProfileStringA("terrain_groups","far_copies","0",path));
@@ -65,7 +166,7 @@ struct MipCommandTest {
             plugin->m_currentZoneId=static_cast<uint16_t>(id);
             plugin->load_active_profile();
             const auto d=plugin->current_settings();
-            CHECK(d.terrain && d.fill && d.farCopies && !d.filter);
+            CHECK(d.terrain && d.fill && d.farCopies && d.smallScenery);
         }
         plugin->m_currentZoneId=48;
         plugin->load_active_profile();
@@ -80,31 +181,31 @@ struct MipCommandTest {
         CHECK(WritePrivateProfileStringA("zone.123","foliage_mipmaps","0",path));
         plugin->m_currentZoneId=0;
         plugin->load_config();
-        CHECK(plugin->m_useZoneProfiles && plugin->m_propRange==4);
+        CHECK(plugin->m_useZoneProfiles && plugin->m_propRange==10);
         CHECK(std::lround(draw_distance_to_slider(plugin->m_drawDistance))==40);
         plugin->m_currentZoneId=123;
         plugin->load_active_profile();
         CHECK(plugin->m_propRange==2 && !plugin->m_scenery.foliageEnabled);
         CHECK(std::lround(draw_distance_to_slider(plugin->m_drawDistance))==5);
-        plugin->m_propRange=3.75f;
+        plugin->m_propRange=10.0f;
         plugin->m_fillEnabled=false;
-        terrainfill::sizeFilterEnabled=false;
+        terrainfill::includeSmallScenery=true;
         terrainfill::includeFarCopies=false;
         plugin->save_config();
         plugin->load_config();
-        CHECK(plugin->m_propRange==3.75f && !plugin->m_fillEnabled && !terrainfill::includeFarCopies && !terrainfill::sizeFilterEnabled);
+        CHECK(plugin->m_propRange==10.0f && !plugin->m_fillEnabled && !terrainfill::includeFarCopies && terrainfill::includeSmallScenery);
         const auto restore=plugin->profile_draft(true,true);
-        CHECK(restore.terrain && restore.fill && restore.filter && restore.farCopies && restore.range==2 && restore.foliage);
+        CHECK(restore.terrain && restore.fill && !restore.smallScenery && restore.farCopies && restore.range==2 && restore.foliage);
         CHECK(std::lround(draw_distance_to_slider(restore.distance))==5);
         plugin->assign_settings(restore);
         plugin->save_config();
         CHECK(!plugin->profile_section_exists("zone.123"));
         plugin->load_config();
-        CHECK(plugin->m_terrainGroupsEnabled && plugin->m_fillEnabled && terrainfill::sizeFilterEnabled && terrainfill::includeFarCopies && plugin->m_propRange==2);
-        CHECK(plugin->read_profile_float("props","range",0)==4);
+        CHECK(plugin->m_terrainGroupsEnabled && plugin->m_fillEnabled && !terrainfill::includeSmallScenery && terrainfill::includeFarCopies && plugin->m_propRange==2);
+        CHECK(plugin->read_profile_float("props","range",0)==10);
         plugin->set_zone_profiles_enabled(false);
         plugin->load_config();
-        CHECK(!plugin->m_useZoneProfiles && !plugin->m_fillEnabled && plugin->m_propRange==4);
+        CHECK(!plugin->m_useZoneProfiles && !plugin->m_fillEnabled && plugin->m_propRange==10);
         CHECK(DeleteFileA(path));
     }
 
@@ -182,7 +283,7 @@ struct MipCommandTest {
         CHECK(report != empty);
         std::ifstream in(report);
         const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-        CHECK(text.find("VanaView 2.14 diagnostic report") != std::string::npos);
+        CHECK(text.find("VanaView 2.15 diagnostic report") != std::string::npos);
         CHECK(text.find("pauses): 900") != std::string::npos);
         CHECK(text.find("\nDraw distance: 20  Object range: ") != std::string::npos);
         CHECK(text.find("Median/p99/max (ms): 30.00 / 40.00 / 90.00") != std::string::npos);
@@ -515,7 +616,7 @@ static void __fastcall test_fill_visit(void* world, void*, int slot, uintptr_t n
     CHECK(!terrainfill::admit(testChunks)); // already on the native list
     CHECK(terrainfill::admit(testChunks+terrainfill::stride));
     CHECK(!terrainfill::admit(testChunks+terrainfill::stride)); // same child in a second leaf
-    CHECK(terrainfill::admit(testChunks+2*terrainfill::stride) == !terrainfill::sizeFilterEnabled); // small prop
+    CHECK(terrainfill::admit(testChunks+2*terrainfill::stride) == terrainfill::includeSmallScenery); // small prop
 }
 using terrainfill::after_list;
 __declspec(naked) static void invoke_fill_end(uintptr_t world, uintptr_t tree, uintptr_t list) {
@@ -581,10 +682,10 @@ static void check_fill() {
     invoke_fill_end(address,address+0x98,reinterpret_cast<uintptr_t>(list));
     CHECK(fillVisits==2);
     g_terrainGroupPolicy=0x10000 | 123;
-    terrainfill::sizeFilterEnabled=false;
+    terrainfill::includeSmallScenery=true;
     invoke_fill_end(address,address+0x98,reinterpret_cast<uintptr_t>(list));
     CHECK(terrainfill::claimed[1] && terrainfill::claimed[2]);
-    terrainfill::sizeFilterEnabled=true;
+    terrainfill::includeSmallScenery=false;
     invoke_fill_end(address,address+0x98,reinterpret_cast<uintptr_t>(list));
     CHECK(terrainfill::claimed[1] && !terrainfill::claimed[2]);
     // One valid, unclaimed flag-2 placement, with a valid camera and bounds.
@@ -603,6 +704,7 @@ static void check_fill() {
     g_terrainGroupPolicy=0;
 }
 int main(int argc,char** argv) {
+    if (argc==3 && !std::strcmp(argv[1],"--horizon-profile")) { MipCommandTest::horizon_profile(argv[2]); return 0; }
     check_fill();
     CHECK(std::lround(draw_distance_to_slider(slider_to_draw_distance(150)))==40);
     check_placement_cap();

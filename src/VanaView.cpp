@@ -1,6 +1,8 @@
+#include <set>
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 
+#include "FeatureSites.h"
 #include "ZonePresets.h"
 #include "Ashita.h"
 #include "TerrainMipmaps.h"
@@ -94,36 +96,6 @@ namespace
         return size != 0;
     }
 
-    uintptr_t find_bytes(const uintptr_t base, const uint32_t size, const uint8_t* pattern, const size_t length)
-    {
-        if (base == 0 || size < length)
-            return 0;
-
-        for (uint32_t i = 0; i <= size - length; ++i)
-        {
-            bool match = true;
-            __try
-            {
-                for (size_t j = 0; j < length; ++j)
-                {
-                    if (*reinterpret_cast<const uint8_t*>(base + i + j) != pattern[j])
-                    {
-                        match = false;
-                        break;
-                    }
-                }
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                match = false;
-            }
-
-            if (match)
-                return base + i;
-        }
-
-        return 0;
-    }
 
     bool bytes_match(const uintptr_t address, const uint8_t* expected, const uint32_t length)
     {
@@ -284,7 +256,7 @@ namespace
     constexpr float kDrawDistanceSliderPower = 2.0f;
     constexpr float kDefaultDrawDistanceSlider = 20.0f;
     constexpr float kDefaultPropRange = 1.25f;
-    constexpr float kMaxPropRange = 4.0f;
+    constexpr float kMaxPropRange = 10.0f;
     constexpr float kLodRangeMin = 0.25f;
     constexpr float kLodRangeMax = 10.0f;
     constexpr int kConfigVersion = 10;
@@ -304,17 +276,8 @@ namespace
 
     float g_propRangeScaleSquared = 1.0f;
     uintptr_t g_terrainRangeReturn = 0;
-    constexpr uint32_t TerrainRangeStoreRva = 0x0017BF58;
-    constexpr uint8_t TerrainRangeSetup[] = {
-        0xD9, 0x9D, 0x24, 0x94, 0x03, 0x00, // fstp [ebp+39424h], the squared world radius
-    };
     constexpr uint8_t TerrainRangeStore[] = {
         0xD9, 0x9D, 0x28, 0x94, 0x03, 0x00, // fstp [ebp+39428h], the per-block squared-range multiplier
-    };
-    constexpr uint8_t TerrainFarArguments[] = {
-        0x8B, 0x85, 0xB4, 0x55, 0x03, 0x00, // mov eax, [ebp+355B4h]
-        0x51, 0x68, 0xCD, 0xCC, 0x4C, 0x3E, // push far; push 0.2f
-        0x51, 0x8D, 0xB5, 0x5C, 0x8E, 0x03, 0x00, // temporary fov; terrain projection destination
     };
     constexpr uint8_t TerrainFarProjectionCall[] = {
         0xD9, 0x1C, 0x24, 0x50, 0x51, 0x56, 0x8B, 0xCD, 0xE8, 0xD7, 0x64, 0x00, 0x00,
@@ -322,20 +285,6 @@ namespace
 
     // Lower 16 bits: Ashita zone ID. Bit 16: supplemental terrain fill enabled in this zone.
     volatile LONG g_terrainGroupPolicy = 0;
-    constexpr uint32_t TerrainGroupSelectRva = 0x0017C2A8;
-    constexpr uint8_t TerrainGroupSelect[] = {
-        0x8B, 0x44, 0x24, 0x20, 0x3B, 0xC3, // mov eax, [esp+20h]; cmp eax, ebx
-        0x0F, 0x84, 0xD1, 0x00, 0x00, 0x00, // Jump to the normal spatial traversal if no group is selected.
-        0x39, 0x5E, 0xFC, 0x0F, 0x84, 0xC8, 0x00, 0x00, 0x00, // Same fallback if the map has no group table.
-    };
-    constexpr uint32_t TerrainGroupFallbackRva = 0x0017C385;
-    constexpr uint8_t TerrainGroupFallback[] = {
-        0x39, 0x1E, 0x74, 0x42, // cmp [esi], ebx; jump to full scan if quadtree is missing
-        0x8B, 0x85, 0x4C, 0x94, 0x03, 0x00,
-    };
-
-    constexpr std::array<uint32_t, 4> LodRangeRvas{0x0017B629, 0x0017B641, 0x0017CA9E, 0x0017CABA};
-    constexpr std::array<uint32_t, 2> LodHighRvas{0x0017B63A, 0x0017CAAF};
     constexpr uint8_t LodRangeExpected[][10] = {
         {0xD9, 0x44, 0x24, 0x14, 0xD8, 0x99, 0xCC, 0x00, 0x00, 0x00},
         {0xD9, 0x44, 0x24, 0x14, 0xD8, 0x99, 0xC8, 0x00, 0x00, 0x00},
@@ -345,52 +294,6 @@ namespace
     constexpr uint8_t LodHighExpected[][2] = {{0x75, 0x05}, {0x75, 0x09}};
     constexpr uint8_t LodHighPatch[][2] = {{0xEB, 0x1D}, {0xEB, 0x25}};
     constexpr uint8_t LodHighTarget[][3] = {{0x8B, 0x59, 0x18}, {0x8B, 0x4F, 0x18}};
-
-    struct TerrainSignature {
-        uint32_t rva;
-        const uint8_t* bytes;
-        uint32_t length;
-    };
-
-    template<size_t N>
-    uintptr_t terrain_site(uintptr_t base, uint32_t size, uint32_t siteRva,
-        const TerrainSignature (&signatures)[N])
-    {
-        if (!base) return 0;
-        for (const uint32_t shift : {0U, 0x15D0U}) {
-            bool matches = true;
-            for (const auto& sig : signatures) {
-                const auto rva = sig.rva + shift;
-                if (rva > size || sig.length > size - rva ||
-                    !bytes_match(base + rva, sig.bytes, sig.length)) {
-                    matches = false;
-                    break;
-                }
-            }
-            if (matches) return base + siteRva + shift;
-        }
-        return 0;
-    }
-
-    std::optional<uint32_t> lod_layout_shift(uintptr_t base, uint32_t size)
-    {
-        // The November retail layout is 0x15D0 bytes past the October layout.
-        if (!base) return std::nullopt;
-        for (const uint32_t shift : {0U, 0x1540U, 0x2B10U}) {
-            const uint32_t lastByte = LodHighRvas.back() + shift + 2 + LodHighPatch[1][1] + sizeof(LodHighTarget[1]);
-            if (lastByte > size) continue;
-            bool matches = true;
-            for (size_t i = 0; matches && i < LodRangeRvas.size(); ++i)
-                matches = bytes_match(base + LodRangeRvas[i] + shift, LodRangeExpected[i], sizeof(LodRangeExpected[i]));
-            for (size_t i = 0; matches && i < LodHighRvas.size(); ++i) {
-                const uintptr_t site = base + LodHighRvas[i] + shift;
-                matches = bytes_match(site, LodHighExpected[i], sizeof(LodHighExpected[i])) &&
-                    bytes_match(site + 2 + LodHighPatch[i][1], LodHighTarget[i], sizeof(LodHighTarget[i]));
-            }
-            if (matches) return shift;
-        }
-        return std::nullopt;
-    }
 
     float draw_distance_to_slider(const float value)
     {
@@ -497,7 +400,7 @@ public:
     const char* GetAuthor(void) const override { return "rockerudon and By-T0r"; }
     const char* GetDescription(void) const override { return "Tunes world draw distance, map LoD, fog, and ground texture filtering."; }
     const char* GetLink(void) const override { return ""; }
-    double GetVersion(void) const override { return 2.14; }
+    double GetVersion(void) const override { return 2.15; }
     // The standard Addons plugin uses priority 0. Block conflicting commands before Lua runs.
     int32_t GetPriority(void) const override { return -1; }
 
@@ -515,6 +418,19 @@ public:
             m_core=nullptr;
             return false;
         }
+        refresh_ffximain();
+        auto* client = shadow_client();
+        IMAGE_DOS_HEADER dos{};
+        IMAGE_NT_HEADERS32 pe{};
+        m_horizon = m_ffxiMainSize==0xbdf000 && safe_read(m_ffxiMainBase,dos) &&
+            dos.e_magic==IMAGE_DOS_SIGNATURE && dos.e_lfanew>0 && dos.e_lfanew<4096 &&
+            safe_read(m_ffxiMainBase+dos.e_lfanew,pe) && pe.Signature==IMAGE_NT_SIGNATURE &&
+            pe.FileHeader.Machine==IMAGE_FILE_MACHINE_I386 && pe.FileHeader.TimeDateStamp==0x69144fb9;
+        if (!resolve_features(client)) {
+            chat("Unsupported client or conflicting graphics settings. VanaView was not loaded.");
+            m_core=nullptr;
+            return false;
+        }
         build_config_path();
         if (m_core && m_core->GetInstallPath()) {
             try {
@@ -529,7 +445,6 @@ public:
         update_current_zone();
         m_scenery.clear();
         load_active_profile();
-        refresh_ffximain();
         schedule_zone_distance();
         apply_lod_mode();
         apply_terrain_profile();
@@ -542,7 +457,7 @@ public:
     {
         if (!m_core) return;
         m_scenery.clear();
-        if (!m_shadows.reset(shadow_client())) chat("Could not restore native shadows; restart the client.");
+        if (!m_shadows.reset(shadow_client())) warn_once("Could not restore native shadows. Restart the client.");
         ::InterlockedExchange(&FogDistanceScale::placementEnabled, 0);
         restore_patch(m_placementCap);
         restore_patch(m_terrainRangePatch);
@@ -638,8 +553,8 @@ public:
             m_shadowUpdate=false;
             auto* client=shadow_client();
             if (!m_shadows.sync(client, GetModuleHandleW(L"NormalShadows.dll")!=nullptr)) {
-                if (!m_shadows.reset(client)) chat("Could not restore native shadows; restart the client.");
-                chat("Shadow override unavailable. Unload standalone NormalShadows and check the client version.");
+                if (!m_shadows.reset(client)) warn_once("Could not restore native shadows. Restart the client.");
+                warn_once("Could not apply the shadow settings.");
             }
         }
         if (m_fillList.patched && isRenderingBackBuffer)
@@ -661,7 +576,7 @@ public:
         const auto presentTime = FrameClock::now();
         const auto zone = get_current_zone();
         ::InterlockedExchange(&FogDistanceScale::placementEnabled,
-            zone != 0 && m_effectsEnabled && m_placementCap.patched && m_fogScaleWorld.patched);
+            m_effectsEnabled && m_fogScaleWorld.patched && (m_horizon || (zone != 0 && m_placementCap.patched)));
         remember_frame(presentTime, zone);
         update_zone_profile(zone);
         if (m_zoneDistancePending) {
@@ -910,13 +825,13 @@ private:
     void apply_active_fog_mode()
     {
         ::InterlockedExchange(&FogDistanceScale::enabled, 0);
-        if (m_effectsEnabled && install_native_fog_scale())
+        if (!m_horizon && m_effectsEnabled && install_native_fog_scale())
             install_placement_cap();
         if (m_effectsEnabled && m_fogMode == FogMode::Game) {
             if (install_native_fog_scale())
                 ::InterlockedExchange(&FogDistanceScale::enabled, 1);
             else
-                chat("Native fog unavailable for this client. Fog follows draw distance.");
+                warn_once("Native fog unavailable for this client. Fog follows draw distance.");
         }
     }
 
@@ -994,7 +909,7 @@ private:
         FogMode fog;
         bool zones, terrain, ground, foliage, simple, excluded;
         shadows::TerrainRange shadowRange;
-        bool fill, filter, farCopies;
+        bool fill, smallScenery, farCopies;
         bool operator==(const SettingsDraft&) const = default;
     };
     std::optional<SettingsDraft> m_uiDraft;
@@ -1020,7 +935,7 @@ private:
     SettingsDraft current_settings() const {
         return {m_drawDistance,m_propRange,m_lodRangeScale,m_lodMode,m_fogMode,m_useZoneProfiles,
             m_terrainGroupsEnabled,m_scenery.groundEnabled,m_scenery.foliageEnabled,m_shadows.simple,
-            m_terrainGroupZoneExcluded,m_shadows.requested,m_fillEnabled,terrainfill::sizeFilterEnabled,terrainfill::includeFarCopies};
+            m_terrainGroupZoneExcluded,m_shadows.requested,m_fillEnabled,terrainfill::includeSmallScenery,terrainfill::includeFarCopies};
     }
     void assign_settings(const SettingsDraft& d) {
         m_drawDistance=d.distance; m_propRange=d.range; m_lodRangeScale=d.lodRange;
@@ -1028,7 +943,7 @@ private:
         m_terrainGroupsEnabled=d.terrain; m_scenery.groundEnabled=d.ground;
         m_scenery.foliageEnabled=d.foliage; m_shadows.simple=d.simple;
         m_terrainGroupZoneExcluded=d.excluded; m_shadows.requested=d.shadowRange;
-        m_fillEnabled=d.fill; terrainfill::sizeFilterEnabled=d.filter; terrainfill::includeFarCopies=d.farCopies;
+        m_fillEnabled=d.fill; terrainfill::includeSmallScenery=d.smallScenery; terrainfill::includeFarCopies=d.farCopies;
     }
     static void apply_preset(SettingsDraft& d, uint16_t zoneId) {
         const auto preset=zonepresets::for_zone(zoneId);
@@ -1036,7 +951,7 @@ private:
         d.range=preset.range;
         d.terrain=preset.terrainExtension.value_or(d.terrain);
         d.fill=preset.fill.value_or(d.fill);
-        d.filter=preset.filter.value_or(d.filter);
+        d.smallScenery=preset.smallScenery.value_or(d.smallScenery);
         d.farCopies=preset.farCopies.value_or(d.farCopies);
     }
     SettingsDraft profile_draft(bool zones, bool globalOnly=false) {
@@ -1079,7 +994,7 @@ private:
     }
     SettingsDraft default_graphics_settings(bool excluded) const {
         return SettingsDraft{default_draw_distance(),kDefaultPropRange,1.0f,LodMode::High,FogMode::Game,
-            false,true,true,true,shadows::NormalShadows::defaultSimple,excluded,shadows::NormalShadows::defaultRange,true,true,false};
+            false,true,true,true,shadows::NormalShadows::defaultSimple,excluded,shadows::NormalShadows::defaultRange,true,false,false};
     }
     bool stage_factory_defaults() {
         m_uiDraft=default_graphics_settings(false);
@@ -1232,11 +1147,13 @@ private:
             if (distance > 20) recommendation("Values above 20 can lower FPS.", true);
             gui->Spacing();
             gui->TextUnformatted(wording("Scenery object distance", "Object range"));
-            show_help_marker(gui, wording("Raise this to see trees, rocks and other scenery from farther away. Ctrl+click to type an exact value.", "Scales the range of map objects from 1.00x to 4.00x. Ctrl+click to enter a value in steps of 0.01x."));
+            show_help_marker(gui, wording("Raise this to see trees, rocks and other scenery from farther away. Drag in steps of 0.1x, or Ctrl+click to type a value.", "Scales the range of map objects from 1.00x to 10.00x. Adjust in steps of 0.1x."));
             gui->SetNextItemWidth(-1.0f);
             float objectRange = d.range;
-            if (gui->SliderFloat("##objectRange", &objectRange, 1.0f, kMaxPropRange, "%.2fx"))
-                d.range = std::round(clamp_float(std::isfinite(objectRange) ? objectRange : d.range, 1.0f, kMaxPropRange) * 100.0f) / 100.0f;
+            // Show the exact saved hundredths until the user edits a legacy value.
+            const float tenths = std::round(objectRange * 10.0f) / 10.0f;
+            if (gui->SliderFloat("##objectRange", &objectRange, 1.0f, kMaxPropRange, objectRange == tenths ? "%.1fx" : "%.2fx"))
+                d.range = std::round(clamp_float(std::isfinite(objectRange) ? objectRange : d.range, 1.0f, kMaxPropRange) * 10.0f) / 10.0f;
 
 
             gui->Spacing();
@@ -1282,9 +1199,9 @@ private:
                 "Adds eligible placements missing from the native scenery list. Requires terrain extension."));
             gui->Indent();
             gui->BeginDisabled(!d.fill);
-            gui->Checkbox(wording("Skip small scenery details###sizeFilter", "Supplemental fill size filter###sizeFilter"), &d.filter);
-            show_help_marker(gui, wording("Skips extra objects that are small or look small from here. Turn this off to keep more grass and leaves. Requires Show extra scenery.",
-                "Filters supplemental placements by size and distance. Disabling the filter can restore small foliage. Requires supplemental fill."));
+            gui->Checkbox(wording("Show small scenery details###smallScenery", "Include small scenery###smallScenery"), &d.smallScenery);
+            show_help_marker(gui, wording("Shows more grass, leaves and other small details when extra scenery is enabled. Dense scenes may run slower.",
+                "Includes supplemental placements that are small or appear small at this distance. This can increase draw cost."));
             gui->Checkbox(wording("Show extra scenery copies###farCopies", "Include far copies###farCopies"), &d.farCopies);
             show_help_marker(gui, wording("Draws more copies of scenery when Show extra scenery is on. Try this if branches or nearby leaves are missing. Dense scenes may run slower.",
                 "Includes placements the map marks as far copies during supplemental fill. Toggling this can also affect nearby foliage."));
@@ -1412,8 +1329,8 @@ private:
                 gui->TextWrapped("%s", wording("Raise Terrain viewing distance for distant hills. Raise Scenery object distance for trees and rocks. If the game slows down, lower one at a time.",
                     "Draw distance sets terrain range. Object range scales map-object visibility. Adjust one at a time to compare frame rate."));
                 section(wording("Missing leaves or branches?", "Supplemental scenery"));
-                gui->TextWrapped("%s", wording("On supported maps, turn on Extend terrain visibility and Show extra scenery. Try turning off Skip small scenery details or turning on Show extra scenery copies.",
-                    "Enable terrain extension and Supplemental fill on supported maps. To check missing foliage, disable Supplemental fill size filter or enable Include far copies."));
+                gui->TextWrapped("%s", wording("On supported maps, turn on Extend terrain visibility and Show extra scenery. Try turning on Show small scenery details or turning on Show extra scenery copies.",
+                    "Enable terrain extension and Supplemental fill on supported maps. To check missing foliage, enable Include small scenery or enable Include far copies."));
                 section(wording("Compare the scene", "Compare effects"));
                 gui->TextWrapped("%s", wording("Keep the camera still and click Disable effects, then Enable effects. Use Keep detail if objects change shape as you approach, or Weather fog for the usual mist. For flickering textures, try the options under Texture shimmer.",
                     "Use Disable effects and Enable effects at a fixed camera position. Select Full under Map LoD for high-detail models, or Game under Fog for the normal weather range. Ground and foliage mipmaps control shimmer independently."));
@@ -1591,7 +1508,8 @@ private:
     void load_global_profile(const int configVersion)
     {
         m_fillEnabled=::GetPrivateProfileIntA("terrain_groups","supplemental_fill",1,m_configPath)!=0;
-        terrainfill::sizeFilterEnabled=::GetPrivateProfileIntA("terrain_groups","size_filter",1,m_configPath)!=0;
+        // Keep the inverse INI key so saved overrides and inherited values retain their meaning.
+        terrainfill::includeSmallScenery=::GetPrivateProfileIntA("terrain_groups","size_filter",1,m_configPath)==0;
         terrainfill::includeFarCopies=::GetPrivateProfileIntA("terrain_groups","far_copies",0,m_configPath)!=0;
         m_propRange = clamp_float(read_profile_float("props", "range", kDefaultPropRange), 1.0f, kMaxPropRange);
         const int legacyMipmaps = ::GetPrivateProfileIntA("mipmaps", "enabled", 1, m_configPath);
@@ -1657,7 +1575,7 @@ private:
     {
         write_profile_float("props", "range", m_propRange);
         write_config_value("terrain_groups","supplemental_fill",m_fillEnabled?"1":"0",m_configPath);
-        write_config_value("terrain_groups","size_filter",terrainfill::sizeFilterEnabled?"1":"0",m_configPath);
+        write_config_value("terrain_groups","size_filter",terrainfill::includeSmallScenery?"0":"1",m_configPath);
         write_config_value("terrain_groups","far_copies",terrainfill::includeFarCopies?"1":"0",m_configPath);
         write_config_value("mipmaps", "ground", m_scenery.groundEnabled ? "1" : "0", m_configPath);
         write_config_value("mipmaps", "foliage", m_scenery.foliageEnabled ? "1" : "0", m_configPath);
@@ -1697,7 +1615,7 @@ private:
             return false;
 
         m_fillEnabled=::GetPrivateProfileIntA(section,"supplemental_fill",m_fillEnabled,m_configPath)!=0;
-        terrainfill::sizeFilterEnabled=::GetPrivateProfileIntA(section,"size_filter",terrainfill::sizeFilterEnabled,m_configPath)!=0;
+        terrainfill::includeSmallScenery=::GetPrivateProfileIntA(section,"size_filter",!terrainfill::includeSmallScenery,m_configPath)==0;
         terrainfill::includeFarCopies=::GetPrivateProfileIntA(section,"far_copies",terrainfill::includeFarCopies,m_configPath)!=0;
         m_propRange = clamp_float(read_profile_float(section, "object_range", m_propRange), 1.0f, kMaxPropRange);
         m_terrainGroupsEnabled = ::GetPrivateProfileIntA(section, "terrain_extension", m_terrainGroupsEnabled, m_configPath) != 0;
@@ -1746,7 +1664,7 @@ private:
         integer("lod_mode",int(m_lodMode),int(defaults.lod));
         integer("fog_mode",int(m_fogMode),int(defaults.fog));
         integer("supplemental_fill",m_fillEnabled,defaults.fill);
-        integer("size_filter",terrainfill::sizeFilterEnabled,defaults.filter);
+        integer("size_filter",!terrainfill::includeSmallScenery,!defaults.smallScenery);
         integer("far_copies",terrainfill::includeFarCopies,defaults.farCopies);
         append("preset_version","1");
         if (!::WritePrivateProfileSectionA(section,entries.c_str(),m_configPath)) m_configWriteFailed=true;
@@ -1759,7 +1677,7 @@ private:
         m_scenery.groundEnabled = true;
         m_scenery.foliageEnabled = true;
         m_useZoneProfiles = true;
-        m_fillEnabled=true; terrainfill::sizeFilterEnabled=true; terrainfill::includeFarCopies=false;
+        m_fillEnabled=true; terrainfill::includeSmallScenery=false; terrainfill::includeFarCopies=false;
         m_activeZoneHasProfile = false;
         m_drawDistance = default_draw_distance();
         m_lodMode = LodMode::High;
@@ -1791,39 +1709,77 @@ private:
         write_config_value(section, key, text, m_configPath);
     }
 
+    std::set<std::string> m_runtimeWarnings;
+    void warn_once(const char* message) {
+        if (m_runtimeWarnings.emplace(message).second) chat("%s",message);
+    }
+
     void refresh_ffximain()
     {
         get_module_range("FFXiMain.dll", m_ffxiMainBase, m_ffxiMainSize);
     }
 
-    bool refresh_drawdistance_pointers()
-    {
-        if (m_worldDistanceAddress != 0 && m_entityDistanceAddress != 0)
-            return true;
-
-        if (m_ffxiMainBase == 0 || m_ffxiMainSize == 0)
-            refresh_ffximain();
-        if (m_ffxiMainBase == 0)
+    bool m_horizon = false;
+    feature_sites::Sites m_sites{};
+    bool resolve_features(uint8_t* client) {
+        if (!client || !m_ffxiMainSize) return false;
+        auto read=[&](size_t rva,void* dst,size_t n) {
+            SIZE_T copied=0;
+            return rva<=m_ffxiMainSize && n<=m_ffxiMainSize-rva &&
+                ReadProcessMemory(GetCurrentProcess(),client+rva,dst,n,&copied) && copied==n;
+        };
+        if (!feature_sites::locate(read,m_ffxiMainBase,m_sites)) return false;
+        // Keep the existing placement policy and shadow constant for each tested client.
+        auto known=shadows::layout_for(client);
+        if (!known && !m_horizon) {return false;}
+        if (!bytes_match(m_ffxiMainBase+m_sites.store+0x54,TerrainFarProjectionCall,sizeof(TerrainFarProjectionCall)) ||
+            m_sites.fill!=m_sites.extension+0xd4 ||
+            !m_shadows.configure(client,m_sites.actor-0x179,m_sites.shadow-24,
+                m_horizon?0x343fdc:known->fullRange,m_ffxiMainSize)) {
             return false;
-
-        const uint8_t signature[] = { 0x8B, 0xC1, 0x48, 0x74, 0x08, 0xD8, 0x0D };
-        const uintptr_t found = find_bytes(m_ffxiMainBase, m_ffxiMainSize, signature, sizeof(signature));
-        if (found == 0)
+        }
+        auto scaler=m_ffxiMainBase+m_sites.scaler;
+        std::array<uint8_t,0x213> code{};
+        FogDistanceScale::Sites fog{};
+        if (m_sites.scaler<0x200 || !safe_read(scaler-0x200,code) ||
+            !FogDistanceScale::locate(code.data(),code.size(),scaler-0x200,fog) ||
+            !horizon_placement_caller()) {
             return false;
-
-        uint32_t worldPtr = 0;
-        uint32_t entityPtr = 0;
-        if (!safe_read(found + 0x07, worldPtr) || !safe_read(found + 0x0F, entityPtr))
-            return false;
-
-        m_worldDistanceAddress = worldPtr;
-        m_entityDistanceAddress = entityPtr;
+        }
+        uint32_t world=0,entity=0;
+        for (auto pair:{std::make_pair(scaler+7,&world),std::make_pair(scaler+15,&entity)}) {
+            MEMORY_BASIC_INFORMATION region{};
+            if (!safe_read(pair.first,*pair.second) ||
+                !VirtualQuery(reinterpret_cast<void*>(*pair.second),&region,sizeof(region)) ||
+                region.AllocationBase!=client || region.State!=MEM_COMMIT ||
+                (region.Protect!=PAGE_READWRITE && region.Protect!=PAGE_WRITECOPY)) {
+                return false;
+            }
+        }
+        m_worldDistanceAddress=world;
+        m_entityDistanceAddress=entity;
         return true;
     }
+    uintptr_t horizon_placement_caller() const {
+        const auto store=object_range_site();
+        const uint8_t lead[]={0xdd,0xd8,0xe8};
+        int32_t rel=0;
+        if (!store || !bytes_match(store-7,lead,sizeof lead) || !safe_read(store-4,rel) ||
+            store+rel!=m_ffxiMainBase+m_sites.scaler-0x5c) return 0;
+        if (m_terrainRangePatch.patched && m_terrainRangePatch.address==store) return store;
+        return bytes_match(store,TerrainRangeStore,sizeof TerrainRangeStore)?store:0;
+    }
+    bool refresh_drawdistance_pointers() const {return m_worldDistanceAddress && m_entityDistanceAddress;}
 
     bool apply_draw_distances()
     {
         if (!m_effectsEnabled) return restore_draw_distances();
+        if (m_horizon) {
+            const auto caller = horizon_placement_caller();
+            if (!caller || !install_native_fog_scale()) return false;
+            FogDistanceScale::placementReturn = caller;
+            ::InterlockedExchange(&FogDistanceScale::placementEnabled,1);
+        }
         if (!capture_original_draw_distances())
             return false;
         return safe_write(m_worldDistanceAddress, m_drawDistance) &&
@@ -1860,8 +1816,7 @@ private:
         if (m_fogScaleWorld.patched && m_fogScaleEntity.patched) return true;
         if (!capture_original_draw_distances()) return false;
         FogDistanceScale::Sites sites{};
-        const uint8_t signature[] = {0x8b,0xc1,0x48,0x74,0x08,0xd8,0x0d};
-        const auto found = find_bytes(m_ffxiMainBase, m_ffxiMainSize, signature, sizeof(signature));
+        const auto found=m_ffxiMainBase+m_sites.scaler;
         if (found < m_ffxiMainBase + 0x200) return false;
         std::array<uint8_t, 0x213> code{};
         if (!safe_read(found - 0x200, code) ||
@@ -1893,21 +1848,9 @@ private:
     {
         if (m_placementCap.patched) return;
         // Relative call immediately before the per-placement range store.
-        static constexpr uint8_t callLead[] = {0xdd,0xd8,0xe8};
-        static constexpr uint8_t capCode[] = {
-            0xd9,0x86,0x24,0x94,0x03,0x00, 0x74,0x1f, 0xd9,0x86,0x28,0x94,0x03,0x00,
-            0xd8,0x8d,0xd0,0x00,0x00,0x00, 0xd9,0x54,0x24,0x24, 0xd8,0xd9,0xdf,0xe0,
-            0xf6,0xc4,0x05,0x7a,0x06,0xdd,0xd8,0xd9,0x44,0x24,0x24,0xd9,0xc9,0xde,0xd9
-        };
-        constexpr TerrainSignature signatures[] = {
-            {0x17bf51, callLead, sizeof(callLead)},
-            {0x17bf45, TerrainRangeSetup, sizeof(TerrainRangeSetup)},
-            {0x17bf75, TerrainFarArguments, sizeof(TerrainFarArguments)},
-            {0x183df2, capCode, sizeof(capCode)}
-        };
-        const auto cap = terrain_site(m_ffxiMainBase, m_ffxiMainSize, 0x183df2, signatures);
-        if (!cap) return;
-        const auto callerReturn = cap - (0x183df2 - TerrainRangeStoreRva);
+        if (!m_sites.cap || !m_sites.store) return;
+        const auto cap=m_ffxiMainBase+m_sites.cap;
+        const auto callerReturn=m_ffxiMainBase+m_sites.store;
         int32_t rel{};
         if (!safe_read(callerReturn - 4, rel) ||
             callerReturn + rel != FogDistanceScale::worldReturn - 6 - 0x61) return;
@@ -2062,40 +2005,24 @@ private:
         save_config(false);
     }
 
-    bool install_terrain_group_hook()
-    {
-        if (m_fillList.patched)
-            return true;
-        if (!m_ffxiMainBase || !m_ffxiMainSize)
-            refresh_ffximain();
-        constexpr TerrainSignature signatures[] = {
-            {TerrainGroupSelectRva, TerrainGroupSelect, sizeof(TerrainGroupSelect)},
-            {TerrainGroupFallbackRva, TerrainGroupFallback, sizeof(TerrainGroupFallback)},
-        };
-        const auto site = terrain_site(m_ffxiMainBase, m_ffxiMainSize, TerrainGroupSelectRva, signatures);
-        if (!site) {
-            chat("Terrain extension unavailable for this client.");
-            return false;
-        }
-        // Validate both native exits, the recursive walker and its argument setup
-        // before enabling the second pass on either supported client layout.
-        const uintptr_t layout = site - TerrainGroupSelectRva;
-        static constexpr uint8_t endBytes[] = {0x89,0x5c,0x24,0x20,0xe9,0xf8,0,0,0};
-        static constexpr uint8_t nodeBytes[] = {0x8b,0x53,0x60,0x8b,0x04,0x82,0x80,0x78,0x08,1,0x76,0x6b,0x8a,0x48,0x0f};
-        static constexpr uint8_t callBytes[] = {0x8b,0x54,0x24,0x1c,0x57,0x50,0x52,0x8b,0xcd,0xe8,0xf8,0x04,0,0};
-        if (bytes_match(layout+0x17c37c,endBytes,sizeof(endBytes)) &&
-            bytes_match(layout+0x17c902,nodeBytes,sizeof(nodeBytes)) &&
-            bytes_match(layout+0x17c3aa,callBytes,sizeof(callBytes))) {
-            terrainfill::listEnd = layout + 0x17c47d;
-            terrainfill::nodeContinue = layout + 0x17c90e;
-            terrainfill::nodeNext = layout + 0x17c979;
-            terrainfill::visit = layout + 0x17c8b0;
-            if (write_jump_patch(m_fillNode,layout+0x17c908,reinterpret_cast<void*>(&terrainfill::filter_node),6) &&
-                write_jump_patch(m_fillList,layout+0x17c37c,reinterpret_cast<void*>(&terrainfill::after_list),9))
+    bool install_terrain_group_hook() {
+        if (m_fillList.patched) return true;
+        if (!m_ffxiMainBase || !m_ffxiMainSize) refresh_ffximain();
+        if (m_sites.fill) {
+            const auto list=m_ffxiMainBase+m_sites.fill;
+            constexpr uint8_t listExit[]={0x89,0x5c,0x24,0x20,0xe9,0xf8,0,0,0};
+            constexpr uint8_t nodeTest[]={0x80,0x78,8,1,0x76,0x6b};
+            if (!bytes_match(list,listExit,sizeof(listExit)) || !bytes_match(list+0x58c,nodeTest,sizeof(nodeTest))) return false;
+            terrainfill::listEnd = list+0x101;
+            terrainfill::nodeContinue = list+0x592;
+            terrainfill::nodeNext = list+0x5fd;
+            terrainfill::visit = list+0x534;
+            if (write_jump_patch(m_fillNode,list+0x58c,reinterpret_cast<void*>(&terrainfill::filter_node),6) &&
+                write_jump_patch(m_fillList,list,reinterpret_cast<void*>(&terrainfill::after_list),9))
                 return true;
             restore_patch(m_fillNode);
         }
-        chat("Selective terrain fill unavailable for this client.");
+        warn_once("Selective terrain fill unavailable for this client.");
         return false;
     }
 
@@ -2138,6 +2065,11 @@ private:
         return true;
     }
 
+    uintptr_t object_range_site() const
+    {
+        return m_sites.store ? m_ffxiMainBase+m_sites.store : 0;
+    }
+
     bool set_prop_range(float range)
     {
         range = std::isfinite(range) ? clamp_float(range,1.0f,kMaxPropRange) : kDefaultPropRange;
@@ -2145,15 +2077,9 @@ private:
         if (range == 1.0f) {
             if (!restore_patch(m_terrainRangePatch)) return false;
         } else if (!m_terrainRangePatch.patched) {
-            constexpr TerrainSignature signatures[] = {
-                {0x17BF45, TerrainRangeSetup, sizeof(TerrainRangeSetup)},
-                {TerrainRangeStoreRva, TerrainRangeStore, sizeof(TerrainRangeStore)},
-                {0x17BF75, TerrainFarArguments, sizeof(TerrainFarArguments)},
-                {0x17BFAC, TerrainFarProjectionCall, sizeof(TerrainFarProjectionCall)},
-            };
-            const auto site = terrain_site(m_ffxiMainBase, m_ffxiMainSize, TerrainRangeStoreRva, signatures);
-            if (!site) {
-                chat("Object range unavailable for this client.");
+            const auto site = object_range_site();
+            if (!site || !bytes_match(site,TerrainRangeStore,sizeof(TerrainRangeStore))) {
+                warn_once("Object range unavailable for this client.");
                 return false;
             }
             g_terrainRangeReturn = site + sizeof(TerrainRangeStore);
@@ -2177,16 +2103,17 @@ private:
         if (!m_effectsEnabled || m_lodMode == LodMode::Off)
             return true;
         if (!m_ffxiMainBase || !m_ffxiMainSize) refresh_ffximain();
-        const auto shift = lod_layout_shift(m_ffxiMainBase, m_ffxiMainSize);
-        if (!shift) return false;
-        return m_lodMode == LodMode::High ? install_lod_high(*shift) : install_lod_range(*shift);
+        if (!m_sites.lod[0] || !m_sites.lod[1]) return false;
+        return m_lodMode == LodMode::High ? install_lod_high() : install_lod_range();
     }
 
-    bool install_lod_high(uint32_t shift)
+    bool install_lod_high()
     {
-        for (size_t i = 0; i < LodHighRvas.size(); ++i) {
-            const uintptr_t site = m_ffxiMainBase + LodHighRvas[i] + shift;
-            if (!write_bytes_patch(m_lodPatchSites[i], site, LodHighPatch[i], sizeof(LodHighPatch[i]))) {
+        for (size_t i = 0; i < std::size(LodHighExpected); ++i) {
+            const uintptr_t site = m_ffxiMainBase+m_sites.lod[i]+17;
+            if (!bytes_match(site,LodHighExpected[i],sizeof(LodHighExpected[i])) ||
+                !bytes_match(site+2+LodHighPatch[i][1],LodHighTarget[i],sizeof(LodHighTarget[i])) ||
+                !write_bytes_patch(m_lodPatchSites[i], site, LodHighPatch[i], sizeof(LodHighPatch[i]))) {
                 restore_lod_patches();
                 return false;
             }
@@ -2194,11 +2121,11 @@ private:
         return true;
     }
 
-    bool install_lod_range(uint32_t shift)
+    bool install_lod_range()
     {
         g_lodRangeScaleSq = m_lodRangeScale * m_lodRangeScale;
-        std::array<uintptr_t, LodRangeRvas.size()> sites{};
-        for (size_t i = 0; i < sites.size(); ++i) sites[i] = m_ffxiMainBase + LodRangeRvas[i] + shift;
+        std::array<uintptr_t, std::size(LodRangeExpected)> sites{};
+        for (size_t i = 0; i < sites.size(); ++i) sites[i] = m_ffxiMainBase+m_sites.lod[i/2]+(i%2 ? (i==1?24:28) : 0);
         void* hooks[] = {
             reinterpret_cast<void*>(&vanaview_lod_range0_hook),
             reinterpret_cast<void*>(&vanaview_lod_range1_hook),
@@ -2212,7 +2139,8 @@ private:
 
         for (size_t i = 0; i < sites.size(); ++i)
         {
-            if (!write_jump_patch(m_lodRangePatchSites[i], sites[i], hooks[i], sizeof(LodRangeExpected[i])))
+            if (!bytes_match(sites[i],LodRangeExpected[i],sizeof(LodRangeExpected[i])) ||
+                !write_jump_patch(m_lodRangePatchSites[i], sites[i], hooks[i], sizeof(LodRangeExpected[i])))
             {
                 restore_lod_patches();
                 return false;

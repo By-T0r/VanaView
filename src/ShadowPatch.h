@@ -60,48 +60,55 @@ namespace shadows
         return nullptr;
     }
 
-    bool matches(const std::uint8_t* base, bool enabled)
+    bool actor_matches(const std::uint8_t* base, const Layout* layout, DWORD routine, bool enabled)
     {
-        const auto* layout=layout_for(base);
-        if (!layout || !readable_region(base, 0xcc000, 0x18d) ||
+        if (!layout || !readable_region(base, routine, 0x18d) ||
             !readable_region(base, layout->setting, sizeof(DWORD)))
             return false;
 
         const DWORD imageBase = reinterpret_cast<DWORD>(base);
         constexpr std::uint8_t fallback[] = {0x8a, 0x8e, 0x7c, 1, 0, 0, 0xf6, 0xd9,
             0x1b, 0xc9, 0x83, 0xe1, 2, 0x66, 0x89, 0x0d};
-        return read<std::uint16_t>(base + 0xcc000) == 0x3d83 &&
-            read<DWORD>(base + 0xcc002) == imageBase + layout->setting &&
-            base[0xcc006] == 2 && base[0xcc007] == 0x75 &&
-            base[0xcc008] == 0x17 &&
-            read<DWORD>(base + 0xcc00b) == imageBase + layout->distance &&
-            read<DWORD>(base + 0xcc01c) == 0xfd &&
-            read<DWORD>(base + 0xcc020) == 0x00bc86d9 &&
-            read<DWORD>(base + DetailedWord) == detailed_word(enabled) &&
-            read<DWORD>(base + 0xcc120) == imageBase + layout->mode &&
-            read<std::uint16_t>(base + 0xcc124) == 0x05c7 &&
-            read<DWORD>(base + 0xcc126) == imageBase + layout->distance &&
-            std::memcmp(base + 0xcc179, fallback, sizeof(fallback)) == 0 &&
-            read<DWORD>(base + 0xcc189) == imageBase + layout->mode;
+        return read<std::uint16_t>(base + routine) == 0x3d83 &&
+            read<DWORD>(base + routine + 0x002) == imageBase + layout->setting &&
+            base[routine + 0x006] == 2 && base[routine + 0x007] == 0x75 &&
+            base[routine + 0x008] == 0x17 &&
+            read<DWORD>(base + routine + 0x00b) == imageBase + layout->distance &&
+            read<DWORD>(base + routine + 0x01c) == 0xfd &&
+            read<DWORD>(base + routine + 0x020) == 0x00bc86d9 &&
+            read<DWORD>(base + routine + 0x11c) == detailed_word(enabled) &&
+            read<DWORD>(base + routine + 0x120) == imageBase + layout->mode &&
+            read<std::uint16_t>(base + routine + 0x124) == 0x05c7 &&
+            read<DWORD>(base + routine + 0x126) == imageBase + layout->distance &&
+            std::memcmp(base + routine + 0x179, fallback, sizeof(fallback)) == 0 &&
+            read<DWORD>(base + routine + 0x189) == imageBase + layout->mode;
+    }
+
+    bool matches(const std::uint8_t* base, bool enabled) {
+        return actor_matches(base,layout_for(base),0xcc000,enabled);
     }
 
     enum class Result { Changed, Unsupported, WriteError, Conflict };
 
-    Result set(std::uint8_t* base, bool enable)
+    Result set_actor(std::uint8_t* base, const Layout* layout, DWORD routine, bool enable)
     {
-        if (!matches(base, !enable))
+        if (!actor_matches(base, layout, routine, !enable))
             return Result::Unsupported;
 
-        auto* word = reinterpret_cast<volatile LONG*>(base + DetailedWord);
+        auto* word = reinterpret_cast<volatile LONG*>(base + routine + 0x11c);
         DWORD protection=0;
-        if (!VirtualProtect(base+DetailedWord,sizeof(LONG),PAGE_EXECUTE_READWRITE,&protection))
+        if (!VirtualProtect(base+routine+0x11c,sizeof(LONG),PAGE_EXECUTE_READWRITE,&protection))
             return Result::WriteError;
         const LONG expected=static_cast<LONG>(detailed_word(!enable));
         const LONG previous=InterlockedCompareExchange(word, static_cast<LONG>(detailed_word(enable)),expected);
-        FlushInstructionCache(GetCurrentProcess(),base+DetailedWord,sizeof(LONG));
+        FlushInstructionCache(GetCurrentProcess(),base+routine+0x11c,sizeof(LONG));
         DWORD ignored=0;
-        VirtualProtect(base+DetailedWord,sizeof(LONG),protection,&ignored);
+        VirtualProtect(base+routine+0x11c,sizeof(LONG),protection,&ignored);
         return previous==expected ? Result::Changed : Result::Conflict;
+    }
+
+    Result set(std::uint8_t* base, bool enable) {
+        return set_actor(base,layout_for(base),0xcc000,enable);
     }
 
     enum class TerrainRange { Native, Full };
@@ -111,15 +118,14 @@ namespace shadows
         return layout.nativeRange;
     }
 
-    bool terrain_matches(const std::uint8_t* base, TerrainRange range)
+    bool terrain_matches(const std::uint8_t* base, TerrainRange range, const Layout* layout, DWORD routine)
     {
-        const auto* layout=layout_for(base);
         if (!layout) return false;
         const auto matches_constant = [base,layout](TerrainRange value, DWORD bits) {
             const auto rva = range_rva(*layout,value);
             return readable_region(base, rva, sizeof(DWORD)) && read<DWORD>(base + rva) == bits;
         };
-        if (!readable_region(base, 0x33e48, 0x54) ||
+        if (!readable_region(base, routine, 0x54) ||
             !matches_constant(TerrainRange::Native, 0x41a00000) ||          // 20.0f
             !matches_constant(TerrainRange::Full, 0x7f7fffff))             // FLT_MAX
             return false;
@@ -128,24 +134,27 @@ namespace shadows
         // Mode 0 loads actor distance, compares it against the threshold, then
         // selects the terrain routine below the threshold and a quad otherwise.
         constexpr std::uint8_t branch[] = {0xdf, 0xe0, 0xf6, 0xc4, 5, 0x7a, 0x1a};
-        return read<WORD>(base + 0x33e48) == 0x05d9 &&
-            read<DWORD>(base + 0x33e4a) == imageBase + layout->distance &&
-            read<WORD>(base + 0x33e4e) == 0x1dd8 &&
-            read<DWORD>(base + TerrainThresholdOperand) == imageBase + range_rva(*layout,range) &&
-            std::memcmp(base + 0x33e60, branch, sizeof(branch)) == 0 &&
-            base[0x33e76] == 0xe8 && read<DWORD>(base + 0x33e77) == layout->terrainCall &&
-            base[0x33e94] == 0xe8 && read<DWORD>(base + 0x33e95) == layout->flatCall;
+        return read<WORD>(base + routine) == 0x05d9 &&
+            read<DWORD>(base + routine + 0x2) == imageBase + layout->distance &&
+            read<WORD>(base + routine + 0x6) == 0x1dd8 &&
+            read<DWORD>(base + routine + 8) == imageBase + range_rva(*layout,range) &&
+            std::memcmp(base + routine + 0x18, branch, sizeof(branch)) == 0 &&
+            base[routine + 0x2e] == 0xe8 && read<DWORD>(base + routine + 0x2f) == layout->terrainCall &&
+            base[routine + 0x4c] == 0xe8 && read<DWORD>(base + routine + 0x4d) == layout->flatCall;
     }
 
-    Result set_terrain(std::uint8_t* base, TerrainRange current, TerrainRange next)
+    bool terrain_matches(const std::uint8_t* base, TerrainRange range) {
+        return terrain_matches(base,range,layout_for(base),TerrainThresholdOperand-8);
+    }
+
+    Result set_terrain(std::uint8_t* base, TerrainRange current, TerrainRange next, const Layout* layout, DWORD routine)
     {
-        if (!terrain_matches(base, current))
+        if (!terrain_matches(base, current,layout,routine))
             return Result::Unsupported;
 
         // Only retarget this instruction. Other systems share the 20.0f literal.
         // All choices point inside the game image, including after plugin unload.
-        const auto* layout=layout_for(base);
-        auto* operand = base + TerrainThresholdOperand;
+        auto* operand = base + routine + 8;
         DWORD protection = 0;
         if (!VirtualProtect(operand, sizeof(LONG), PAGE_EXECUTE_READWRITE, &protection))
             return Result::WriteError;
@@ -157,5 +166,8 @@ namespace shadows
         DWORD ignored = 0;
         VirtualProtect(operand, sizeof(LONG), protection, &ignored);
         return previous == expected ? Result::Changed : Result::Conflict;
+    }
+    Result set_terrain(std::uint8_t* base, TerrainRange current, TerrainRange next) {
+        return set_terrain(base,current,next,layout_for(base),TerrainThresholdOperand-8);
     }
 }
