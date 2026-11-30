@@ -47,6 +47,13 @@ bool __cdecl admit(uintptr_t chunk)
                       reinterpret_cast<const float*>(renderer + 0x390f0))) {
         return false;
     }
+    // In Baileys the native visibility groups decide which corridor panels to draw.
+    if ((g_terrainGroupPolicy & 0xffff) == 161) {
+        const auto mesh = *reinterpret_cast<const uintptr_t*>(chunk + 0x18);
+        struct MeshName { char bytes[16]; } name{};
+        if (safe_read(mesh + 8, name) && std::memcmp(name.bytes, "b_00            ", sizeof(name.bytes)) == 0)
+            return false;
+    }
     claimed[i] = 1;
     return true;
 }

@@ -400,7 +400,7 @@ public:
     const char* GetAuthor(void) const override { return "rockerudon and By-T0r"; }
     const char* GetDescription(void) const override { return "Tunes world draw distance, map LoD, fog, and ground texture filtering."; }
     const char* GetLink(void) const override { return ""; }
-    double GetVersion(void) const override { return 2.15; }
+    double GetVersion(void) const override { return 2.16; }
     // The standard Addons plugin uses priority 0. Block conflicting commands before Lua runs.
     int32_t GetPriority(void) const override { return -1; }
 

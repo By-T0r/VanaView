@@ -283,7 +283,7 @@ struct MipCommandTest {
         CHECK(report != empty);
         std::ifstream in(report);
         const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-        CHECK(text.find("VanaView 2.15 diagnostic report") != std::string::npos);
+        CHECK(text.find("VanaView 2.16 diagnostic report") != std::string::npos);
         CHECK(text.find("pauses): 900") != std::string::npos);
         CHECK(text.find("\nDraw distance: 20  Object range: ") != std::string::npos);
         CHECK(text.find("Median/p99/max (ms): 30.00 / 40.00 / 90.00") != std::string::npos);
@@ -700,6 +700,19 @@ static void check_fill() {
     terrainfill::includeFarCopies=false;
     terrainfill::claimed[1]=0;
     CHECK(!terrainfill::admit(candidate));
+    // Only the exact Baileys panel defers to native visibility.
+    chunks[terrainfill::stride+0x0a]=0;
+    char mesh[25]{};
+    std::memcpy(mesh+8, "b_00            ", 16);
+    *reinterpret_cast<uintptr_t*>(candidate+0x18)=reinterpret_cast<uintptr_t>(mesh);
+    g_terrainGroupPolicy=0x10000 | 161;
+    CHECK(!terrainfill::admit(candidate) && !terrainfill::claimed[1]);
+    g_terrainGroupPolicy=0x10000 | 138; // Castle Zvahl Baileys [S]
+    CHECK(terrainfill::admit(candidate));
+    terrainfill::claimed[1]=0;
+    g_terrainGroupPolicy=0x10000 | 161;
+    mesh[12]='a';
+    CHECK(terrainfill::admit(candidate));
     terrainfill::renderer=0;
     g_terrainGroupPolicy=0;
 }
