@@ -400,7 +400,7 @@ public:
     const char* GetAuthor(void) const override { return "rockerudon and By-T0r"; }
     const char* GetDescription(void) const override { return "Tunes world draw distance, map LoD, fog, and ground texture filtering."; }
     const char* GetLink(void) const override { return ""; }
-    double GetVersion(void) const override { return 2.16; }
+    double GetVersion(void) const override { return 2.17; }
     // The standard Addons plugin uses priority 0. Block conflicting commands before Lua runs.
     int32_t GetPriority(void) const override { return -1; }
 
@@ -1728,14 +1728,14 @@ private:
             return rva<=m_ffxiMainSize && n<=m_ffxiMainSize-rva &&
                 ReadProcessMemory(GetCurrentProcess(),client+rva,dst,n,&copied) && copied==n;
         };
-        if (!feature_sites::locate(read,m_ffxiMainBase,m_sites)) return false;
         // Keep the existing placement policy and shadow constant for each tested client.
         auto known=shadows::layout_for(client);
-        if (!known && !m_horizon) {return false;}
+        const DWORD fullRange=m_horizon?0x343fdc:(known?known->fullRange:0);
+        if (!feature_sites::locate(read,m_ffxiMainBase,m_sites,fullRange) || !m_sites.fullRange) return false;
         if (!bytes_match(m_ffxiMainBase+m_sites.store+0x54,TerrainFarProjectionCall,sizeof(TerrainFarProjectionCall)) ||
             m_sites.fill!=m_sites.extension+0xd4 ||
             !m_shadows.configure(client,m_sites.actor-0x179,m_sites.shadow-24,
-                m_horizon?0x343fdc:known->fullRange,m_ffxiMainSize)) {
+                m_sites.fullRange,m_ffxiMainSize)) {
             return false;
         }
         auto scaler=m_ffxiMainBase+m_sites.scaler;

@@ -7,7 +7,7 @@
 #include <initializer_list>
 #include <vector>
 namespace feature_sites {
-struct Sites { DWORD scaler{}, store{}, cap{}, lod[2]{}, extension{}, fill{}, actor{}, shadow{}; };
+struct Sites { DWORD scaler{}, store{}, cap{}, lod[2]{}, extension{}, fill{}, actor{}, shadow{}, fullRange{}; };
 // Locations are relative to the mapped module and resolved before enabling effects.
 using Bytes = std::vector<uint8_t>;
 using Pattern = std::initializer_list<uint8_t>;
@@ -24,8 +24,9 @@ inline int64_t target(const Bytes& b, size_t p) {
 }
 
 template<typename Read>
-bool locate(Read read, uintptr_t base, Sites& sites) {
+bool locate(Read read, uintptr_t base, Sites& sites, DWORD fullRange=0) {
     sites={};
+    sites.fullRange=fullRange;
     IMAGE_DOS_HEADER dos{};
     IMAGE_NT_HEADERS32 nt{};
     if (!read(0,&dos,sizeof dos) || dos.e_magic!=IMAGE_DOS_SIGNATURE ||
@@ -46,6 +47,18 @@ bool locate(Read read, uintptr_t base, Sites& sites) {
             s.Misc.VirtualSize>nt.OptionalHeader.SizeOfImage-s.VirtualAddress) return false;
         if (!std::memcmp(s.Name,".text\0\0\0",8) && (s.Characteristics&IMAGE_SCN_MEM_EXECUTE)) {
             code=s; ++codeSections;
+        }
+        // The terrain patch needs a stable FLT_MAX operand in read-only client data.
+        if (!fullRange && !std::memcmp(s.Name,".rdata\0\0",8) && (s.Characteristics&IMAGE_SCN_MEM_READ) &&
+            !(s.Characteristics&(IMAGE_SCN_MEM_WRITE|IMAGE_SCN_MEM_EXECUTE))) {
+            if (s.Misc.VirtualSize>0x4000000 || s.VirtualAddress%4) return false;
+            Bytes data(s.Misc.VirtualSize);
+            if (!read(s.VirtualAddress,data.data(),data.size())) return false;
+            for (size_t i=0;i+4<=data.size();i+=4) {
+                if (word(data,i)!=0x7f7fffff) continue;
+                if (sites.fullRange) return false;
+                sites.fullRange=s.VirtualAddress+static_cast<DWORD>(i);
+            }
         }
     }
     if (codeSections!=1 || !code.Misc.VirtualSize || code.Misc.VirtualSize>0x4000000) return false;
